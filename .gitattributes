@@ -1,0 +1,5 @@
+# 基线封存文件：禁止任何行尾/编码转换，保证工作区副本与源文件逐字节一致
+# 理由：附件 C.1 的「封存」以 SHA-256 为准；core.autocrlf=true 会在 checkout 时
+# 把 LF 改写为 CRLF，使工作区哈希漂移而 blob 不变，破坏可复核性。
+docs/baseline/*.md    -text
+docs/baseline/*.txt   -text
