@@ -3,7 +3,10 @@ name = "orca-ops"
 version = "0.1.0"
 description = "ORCA-OPS-ARCH-001 V1.3.1 自我运营与进化体系 · MVP（M0–M3）"
 requires-python = ">=3.11,<3.13"
-dependencies = []
+# tzdata：Windows 不提供 IANA 时区库，stdlib 的 zoneinfo 在 Windows 上必须依赖它
+# 才能解析 Asia/Shanghai 等时区名。纯数据包、无代码，是 stdlib 在 Windows 上的官方补充。
+# 见 docs/notes/2026-12-19-windows-tzdata-dependency.md
+dependencies = ["tzdata>=2024.1"]
 
 [project.scripts]
 orca-ops = "orca_ops.cli:main"
