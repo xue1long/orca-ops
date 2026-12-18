@@ -224,15 +224,18 @@ def test_f9_usage_provider_ids_are_hashed():
 def test_f10_report_model_is_structural_and_markdown_subset_is_clear():
     model = {"as_of": "2026-12-19", "freshness": {"n": 1}, "metrics": [], "occurrence_summary": [], "additional_runs": []}
     from orca_ops.cli import _project_report_model
-    projected = _project_report_model({**model, "body": "PRIVATE_BODY_SENTINEL"})
+    projected = _project_report_model({**model, "body": "PRIVATE_BODY_SENTINEL", "unknown": "PRIVATE_UNKNOWN_SENTINEL"})
+    assert set(projected) == {"as_of", "freshness", "metrics", "occurrence_summary", "additional_runs"}
     assert "PRIVATE_BODY_SENTINEL" not in json.dumps(projected)
-    assert "model is a superset of Markdown and adds only structural fields" in (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8")
+    assert "PRIVATE_UNKNOWN_SENTINEL" not in json.dumps(projected)
+    doc = (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8").lower()
+    assert ("超集" in doc or "superset" in doc) and ("结构字段" in doc or "structural fields" in doc)
 
 
 def test_f11_bytecode_cache_is_ignored_and_documented():
     assert "__pycache__/" in (ROOT / ".gitignore").read_text(encoding="utf-8")
-    doc = (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8")
-    assert "不改台账" in doc and "__pycache__/" in doc
+    doc = (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8").lower()
+    assert ("不改台账" in doc or "does not modify the ledger" in doc) and "__pycache__/" in doc
 
 
 def test_f12_evaluator_filters_business_day_and_excludes_outside_sentinel():
@@ -255,8 +258,8 @@ def test_f13_truncated_collection_gap_is_unknown_complete_gap_is_missed():
     complete = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z", collection_complete=True)
     assert partial[0]["status"] == "unknown" and partial[0]["status"] != "missed"
     assert complete[0]["status"] == "missed"
-    doc = (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8")
-    assert "pages_fetched" in doc and "数据可能不完整" in doc
+    doc = (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8").lower()
+    assert "pages_fetched" in doc and ("数据可能不完整" in doc or "data may be incomplete" in doc)
 
 
 def test_f13_cli_passes_truncated_observation_state_into_reconciliation(tmp_path):
