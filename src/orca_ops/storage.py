@@ -22,7 +22,7 @@ def init_db(path: str | Path) -> sqlite3.Connection:
       scheduled_at TEXT NOT NULL, due_at TEXT NOT NULL, timezone TEXT NOT NULL,
       occurrence_kind TEXT NOT NULL, status TEXT NOT NULL, occurred_at TEXT, evidence_ref TEXT,
       late INTEGER NOT NULL DEFAULT 0, grace_until TEXT, pending INTEGER NOT NULL DEFAULT 0,
-      planned INTEGER NOT NULL DEFAULT 1
+      planned INTEGER NOT NULL DEFAULT 1, completeness_observed_at TEXT, completeness_truncated INTEGER
     );
     CREATE TABLE IF NOT EXISTS metric_results (
       result_id TEXT PRIMARY KEY, metric_id TEXT NOT NULL, metric_version TEXT NOT NULL,
@@ -32,7 +32,7 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     );
     """)
     columns = {row[1] for row in db.execute("PRAGMA table_info(expected_occurrences)")}
-    for name, definition in (("grace_until", "TEXT"), ("pending", "INTEGER NOT NULL DEFAULT 0"), ("planned", "INTEGER NOT NULL DEFAULT 1")):
+    for name, definition in (("grace_until", "TEXT"), ("pending", "INTEGER NOT NULL DEFAULT 0"), ("planned", "INTEGER NOT NULL DEFAULT 1"), ("completeness_observed_at", "TEXT"), ("completeness_truncated", "INTEGER")):
         if name not in columns:
             db.execute(f"ALTER TABLE expected_occurrences ADD COLUMN {name} {definition}")
     metric_columns = {row[1] for row in db.execute("PRAGMA table_info(metric_results)")}
@@ -56,8 +56,8 @@ def upsert_observations(db: sqlite3.Connection, observations: Iterable[dict[str,
 def upsert_occurrences(db: sqlite3.Connection, occurrences: Iterable[dict[str, Any]]) -> int:
     items = list(occurrences)
     for item in items:
-        db.execute("INSERT INTO expected_occurrences(occurrence_key,automation_id,schedule_revision,scheduled_at,due_at,timezone,occurrence_kind,status,occurred_at,evidence_ref,late,grace_until,pending,planned) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(occurrence_key) DO UPDATE SET status=excluded.status,occurred_at=excluded.occurred_at,evidence_ref=excluded.evidence_ref,late=excluded.late,grace_until=excluded.grace_until,pending=excluded.pending,planned=excluded.planned",
-                   tuple(item.get(key) for key in ("occurrence_key", "automation_id", "schedule_revision", "scheduled_at", "due_at", "timezone", "occurrence_kind", "status", "occurred_at", "evidence_ref", "late", "grace_until", "pending", "planned")))
+        db.execute("INSERT INTO expected_occurrences(occurrence_key,automation_id,schedule_revision,scheduled_at,due_at,timezone,occurrence_kind,status,occurred_at,evidence_ref,late,grace_until,pending,planned,completeness_observed_at,completeness_truncated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(occurrence_key) DO UPDATE SET status=excluded.status,occurred_at=excluded.occurred_at,evidence_ref=excluded.evidence_ref,late=excluded.late,grace_until=excluded.grace_until,pending=excluded.pending,planned=excluded.planned,completeness_observed_at=excluded.completeness_observed_at,completeness_truncated=excluded.completeness_truncated",
+                   tuple(item.get(key) for key in ("occurrence_key", "automation_id", "schedule_revision", "scheduled_at", "due_at", "timezone", "occurrence_kind", "status", "occurred_at", "evidence_ref", "late", "grace_until", "pending", "planned", "completeness_observed_at", "completeness_truncated")))
     db.commit()
     return len(items)
 

@@ -48,19 +48,19 @@ def _slots(plan: dict[str, Any], start: datetime, end: datetime):
                 yield aware
             cursor += timedelta(days=1)
     else:
-        raise ValueError(f"unsupported plan recurrence: {plan['rrule']}")
+        raise ValueError("unsupported plan recurrence in field rrule; allowed frequencies are HOURLY and DAILY")
 
 
-def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, str], observations: list[dict[str, Any]] | None = None, *, as_of: str | None = None, collection_complete: bool | set[str] = True) -> list[dict[str, Any]]:
+def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, str], observations: list[dict[str, Any]] | None = None, *, as_of: str | None = None, collection_complete: bool | set[str] = True, collection_observations: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     start, end = map(_utc, window)
     now = _utc(as_of) if as_of else datetime.now(timezone.utc)
     runs = list(observations or [])
     result: list[dict[str, Any]] = []
     matched_ids: set[str] = set()
     for plan in plans:
-        plan_collection_complete = (str(plan["automation_id"]) in collection_complete) if isinstance(collection_complete, set) else collection_complete
         grace = timedelta(minutes=int(plan.get("grace_minutes", 0)))
         for scheduled in _slots(plan, start, end):
+            basis = None
             due = scheduled
             grace_until = due + grace
             identity = f"{plan['automation_id']}|{plan['schedule_revision']}|{scheduled.isoformat()}"
@@ -85,16 +85,30 @@ def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, s
                 pending = False
             elif now <= grace_until:
                 status, occurred, evidence, pending = "expected", None, None, True
-            elif not plan_collection_complete:
-                status, occurred, evidence, pending = "unknown", None, None, False
+            elif collection_observations is not None:
+                candidates = [item for item in collection_observations
+                              if str(item.get("automation_id")) == str(plan["automation_id"])
+                              and item.get("observed_at") and _utc(item["observed_at"]) >= grace_until]
+                basis = max(candidates, key=lambda item: str(item["observed_at"])) if candidates else None
+                if basis is None or basis.get("truncated"):
+                    status, occurred, evidence, pending = "unknown", None, None, False
+                else:
+                    status, occurred, evidence, pending = "missed", None, None, False
             else:
-                status, occurred, evidence, pending = "missed", None, None, False
+                plan_collection_complete = (str(plan["automation_id"]) in collection_complete) if isinstance(collection_complete, set) else collection_complete
+                if not plan_collection_complete:
+                    status, occurred, evidence, pending = "unknown", None, None, False
+                else:
+                    basis = None
+                    status, occurred, evidence, pending = "missed", None, None, False
             result.append({"occurrence_key": key, "occurrence_id": identity,
                 "automation_id": str(plan["automation_id"]), "schedule_revision": str(plan["schedule_revision"]),
                 "scheduled_at": scheduled.isoformat(), "due_at": due.isoformat(), "grace_until": grace_until.isoformat(),
                 "timezone": plan["timezone"], "occurrence_kind": "scheduled", "status": status,
                 "occurred_at": occurred, "evidence_ref": evidence, "late": int(bool(occurred and _utc(occurred) > grace_until)),
-                "pending": pending, "planned": True})
+                "pending": pending, "planned": True,
+                "completeness_observed_at": basis.get("observed_at") if basis else None,
+                "completeness_truncated": int(bool(basis.get("truncated"))) if basis else None})
     # Runs that do not connect to a current scheduled slot are retained as visible extras.
     for run in runs:
         if run.get("runNumber") is None:

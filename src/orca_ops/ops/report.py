@@ -20,6 +20,9 @@ def render(report_model: dict[str, Any]) -> str:
     collection = report_model.get("collection", {})
     if collection:
         lines.append(f"Collection: pages_fetched={collection.get('pages_fetched', 0)}, truncated={str(bool(collection.get('truncated'))).lower()}")
+        lines.append(f"Observation parse failures: {collection.get('observation_parse_failures', 0)}")
+        if collection.get("parse_failure_automation_ids"):
+            lines.append(f"Parse failure automation IDs: {', '.join(collection['parse_failure_automation_ids'])}")
         if collection.get("truncated"):
             lines.append("WARNING: collection is truncated; metrics may be incomplete.")
         lines.append("")
@@ -29,6 +32,13 @@ def render(report_model: dict[str, Any]) -> str:
         lines.append("No occurrence reconciliation available.")
     for item in summaries:
         lines.append(f"- {item['automation_id']}: generated={item['generated']}, fired={item['fired']}, skipped_precheck={item['skipped_precheck']}, missed={item['missed']}, pending={item['pending']}, unknown={item['unknown']}")
+    evidence = report_model.get("completeness_evidence", [])
+    if evidence:
+        lines.extend(["", "### Slot completeness evidence", ""])
+        for item in evidence:
+            basis = item.get("completeness_observed_at") or "no observation after grace boundary"
+            state = "truncated" if item.get("completeness_truncated") else "complete" if item.get("completeness_observed_at") else "none"
+            lines.append(f"- {item.get('automation_id')}: {item.get('scheduled_at')} status={item.get('status')}; basis={basis} ({state})")
     lines.extend(["", "## Plan-external runs", ""])
     extras = report_model.get("additional_runs", [])
     if not extras:

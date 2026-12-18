@@ -172,11 +172,110 @@ def test_f4_unknown_trigger_is_scrubbed_and_error_does_not_echo():
     projected = project_run({"id": "r", "trigger": sentinel})
     serialized = json.dumps(projected)
     assert projected["trigger"] == "unknown"
-    assert len(projected["trigger_summary"]) <= 48
+    assert "trigger_summary" not in projected
+    assert "triggerSummaryHash" in projected
     assert sentinel not in serialized and "PRIVATE_TRIGGER_SENTINEL" not in serialized
     with pytest.raises(ValueError) as exc:
         occurrence_kind_from_trigger(sentinel)
     assert sentinel not in str(exc.value)
+
+
+def test_g1_completeness_is_selected_per_slot_and_reports_basis():
+    window = ("2026-12-19T09:00:00Z", "2026-12-19T11:00:00Z")
+    evidence = [
+        {"automation_id": "a1", "observed_at": "2026-12-19T09:06:00Z", "truncated": False},
+        {"automation_id": "a1", "observed_at": "2026-12-19T10:06:00Z", "truncated": True},
+    ]
+    result = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z", collection_observations=evidence)
+    assert [item["status"] for item in result] == ["unknown", "unknown"]
+    assert result[0]["completeness_observed_at"] == "2026-12-19T10:06:00Z"
+    assert result[0]["completeness_truncated"] == 1
+    assert result[1]["completeness_truncated"] == 1
+    evidence_report = render({"completeness_evidence": result})
+    assert "Slot completeness evidence" in evidence_report and "2026-12-19T10:06:00Z" in evidence_report
+    complete_only = build_expected_occurrences(plans(), window[:1] + ("2026-12-19T10:00:00Z",), as_of="2026-12-19T12:00:00Z", collection_observations=evidence[:1])
+    assert complete_only[0]["status"] == "missed" and complete_only[0]["completeness_truncated"] == 0
+    no_evidence = build_expected_occurrences(plans(), window[:1] + ("2026-12-19T10:00:00Z",), as_of="2026-12-19T12:00:00Z", collection_observations=[])
+    assert no_evidence[0]["status"] == "unknown" and no_evidence[0]["completeness_observed_at"] is None
+
+
+def test_g2_corrupt_observation_is_counted_and_slot_is_unknown(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?)", ("corrupt", plans()[0]["automation_id"], "2020-01-01T12:00:00Z", "{broken", 0, 1))
+    db.commit()
+    db.close()
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("plans.toml").write_text(f'''[[plan]]\nautomation_id = "{plans()[0]["automation_id"]}"\nschedule_revision = 1\ntimezone = "UTC"\nrrule = "FREQ=HOURLY;BYMINUTE=0"\ngrace_minutes = 5\nacceptance_predicate_ref = "test"\n''', encoding="utf-8")
+    config_dir.joinpath("metrics.toml").write_text('[metrics.A01]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="unknown"\n', encoding="utf-8")
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "reconcile", "--start", "2020-01-01T11:00:00Z", "--end", "2020-01-01T12:00:00Z", "--json"]) == 0
+    output = capsys.readouterr().out
+    assert '"observation_parse_failures": 1' in output
+    assert plans()[0]["automation_id"] in output
+    db = init_db(db_path)
+    assert rows(db, "expected_occurrences")[0]["status"] == "unknown"
+    db.close()
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "doctor", "--json"]) == 0
+    doctor = json.loads(capsys.readouterr().out)
+    assert doctor["coverage"]["observation_parse_failures"] == 1
+    assert plans()[0]["automation_id"] in doctor["coverage"]["parse_failure_automation_ids"]
+    assert main(["--db", str(db_path), "report", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert "Observation parse failures: 1" in report["markdown"]
+
+
+def test_g3_unknown_trigger_persists_only_hash():
+    original = "Password123 SECRETKEY"
+    projected = project_run({"id": "r", "trigger": original})
+    serialized = json.dumps(projected)
+    assert original not in serialized and "Password123 SECRETKEY" not in serialized
+    assert "triggerSummaryHash" in projected and "trigger_summary" not in projected
+
+
+def test_g4_bad_recurrence_and_config_errors_do_not_echo_free_text(tmp_path, capsys):
+    secret = "PRIVATE_RRULE_SENTINEL"
+    with pytest.raises(ValueError) as exc:
+        build_expected_occurrences([{**plans()[0], "rrule": secret}], ("2026-12-19T09:00:00Z", "2026-12-19T10:00:00Z"))
+    assert secret not in str(exc.value)
+    bad_config = tmp_path / "secret-config.toml"
+    bad_config.write_text(f'bad = "{secret}\n', encoding="utf-8")
+    with pytest.raises(ConfigError) as config_exc:
+        load_plans(bad_config)
+    assert secret not in str(config_exc.value) and str(tmp_path) not in str(config_exc.value)
+    config_dir = tmp_path / "cli-config"
+    config_dir.mkdir()
+    config_dir.joinpath("plans.toml").write_text(f'''[[plan]]\nautomation_id = "a1"\nschedule_revision = 1\ntimezone = "UTC"\nrrule = "{secret}"\ngrace_minutes = 5\nacceptance_predicate_ref = "test"\n''', encoding="utf-8")
+    assert main(["--config-dir", str(config_dir), "--db", str(tmp_path / "ledger.sqlite"), "reconcile", "--start", "2026-12-19T09:00:00Z", "--end", "2026-12-19T10:00:00Z"]) == 2
+    assert secret not in capsys.readouterr().err
+
+
+def test_g5_duplicate_idless_runs_are_deduplicated(monkeypatch):
+    def fake(_args):
+        return 0, {"runs": [{"trigger": "manual", "status": "completed"}, {"trigger": "manual", "status": "completed"}]}
+    monkeypatch.setattr(orca_cli, "run_orca_json", fake)
+    collected = orca_cli.collect_runs("a1")
+    assert len(collected) == 1
+
+
+def test_g6_database_truncated_column_is_authoritative(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    item = {"id": "a1", "automationId": plans()[0]["automation_id"], "source_id": "a1", "observed_at": "2020-01-01T12:00:00Z"}
+    upsert_observations(db, [item], truncated=True)
+    stored = rows(db, "observations")[0]
+    assert "collection_truncated" not in json.loads(stored["payload_json"])
+    assert stored["truncated"] == 1
+    db.close()
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("plans.toml").write_text(f'''[[plan]]\nautomation_id = "{plans()[0]["automation_id"]}"\nschedule_revision = 1\ntimezone = "UTC"\nrrule = "FREQ=HOURLY;BYMINUTE=0"\ngrace_minutes = 5\nacceptance_predicate_ref = "test"\n''', encoding="utf-8")
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "reconcile", "--start", "2020-01-01T11:00:00Z", "--end", "2020-01-01T12:00:00Z"]) == 0
+    capsys.readouterr()
+    db = init_db(db_path)
+    result = rows(db, "expected_occurrences")[0]
+    assert result["status"] == "unknown" and result["completeness_truncated"] == 1
+    db.close()
 
 
 def test_f5_run_pages_follow_cursors_deduplicate_and_report_truncation(monkeypatch):

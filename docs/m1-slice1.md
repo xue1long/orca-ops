@@ -4,7 +4,7 @@
 
 本片实现 Orca Automation 元数据与 run 记录的只读采集、字段白名单投影、SQLite 幂等台账、版本化计划对账、A01、DQ01 新鲜度行和只读 Markdown 报告。`orca-ops` CLI 是台账的唯一写入入口；`doctor` 与 `report` 只读。运行时依赖只有 Windows 时区数据库包 `tzdata`，指标与计划用 stdlib `tomllib` 读取。
 
-Automation 列表与 run JSON 在适配器内存中立即投影。run 投影逐层允许字段；`title`、`outputSnapshot.content`、`precheckResult.stdout/stderr/command`、任意 prompt/消息字段不落盘。顶层 `providerSessionId` / `attribution`（目前真实 run 顶层没有这两个键）以及 `usage` 内的同名字段只存 SHA-256 引用，usage 引用字段名带 `Hash` 后缀。预检仅保留 `exitCode`、`timedOut`、`durationMs`。trigger 归一化为受限类别，未知 trigger 只存受限摘要。`completed` 对应 fired，`skipped_precheck` 对应 occurrence 状态 skipped_precheck；非零退出码或超时也映射为 skipped_precheck。缺状态为 unknown。
+Automation 列表与 run JSON 在适配器内存中立即投影。run 投影逐层允许字段；`title`、`outputSnapshot.content`、`precheckResult.stdout/stderr/command`、任意 prompt/消息字段不落盘。顶层 `providerSessionId` / `attribution`（目前真实 run 顶层没有这两个键）以及 `usage` 内的同名字段只存 SHA-256 引用，usage 引用字段名带 `Hash` 后缀。预检仅保留 `exitCode`、`timedOut`、`durationMs`。trigger 归一化为受限类别，未知 trigger 不存值，只存 `triggerSummaryHash`。`completed` 对应 fired，`skipped_precheck` 对应 occurrence 状态 skipped_precheck；非零退出码或超时也映射为 skipped_precheck。缺状态为 unknown。
 
 ## 配置和口径
 
@@ -41,14 +41,18 @@ report `--json` 的 `model` 是 Markdown 的超集，只多纯结构字段（fre
 
 `doctor` 是只读操作，不改台账；Python 可能在工作区生成被 `.gitignore` 忽略的 `__pycache__/` 字节码缓存，这是预期的一次性副作用，不属于台账写入。
 
-采集 runs 会按 `nextCursor` 跟取全部页面并按 run ID 去重；结果记录真实 `pages_fetched`。若接口仍报告截断、缺少后续 cursor 或 cursor 异常，保留 `truncated=true`，报告显示页数并提示 A01 数据可能不完整。采集完整性传入对账：截断覆盖范围内没有运行记录的槽位是 unknown；只有完整采集时，已过 grace 且无记录才判 missed。
+采集 runs 会按 `nextCursor` 跟取全部页面并按 run ID 去重；无 ID 记录按投影内容的规范化哈希去重。结果记录真实 `pages_fetched`。若接口仍报告截断、缺少后续 cursor 或 cursor 异常，保留 `truncated=true`，报告显示页数并提示 A01 数据可能不完整。
+
+完整性按每个计划槽位判断：仅在 `observed_at >= grace_until` 的观测中选择时间最新的一条；该观测数据库列 `truncated=0` 且槽位没有匹配 run 时判 `missed`，该观测 `truncated=1` 时判 `unknown`。没有任何到达 grace 界的观测时也判 `unknown`。观测行保存所用 `completeness_observed_at` 和 `completeness_truncated`，报告逐槽位显示依据时间/状态；数据库列是截断状态唯一真值，payload 中的同名值不参与判定。
+
+对账遇到无法解析的 observation payload 时继续处理其他观测，但将该行按数据库中的 automation ID 和时间作为截断/未知完整性证据，避免把损坏记录造成的缺 run 误判为 missed。损坏行条数及 automation ID 列表以 `observation_parse_failures` / `parse_failure_automation_ids` 结构化呈现在 `doctor --json` 与报告中；报告 Markdown 显示失败条数与 ID。
 
 ## 本轮逐项修复
 
 - F1：窗口仅接受日期与 IANA 时区组成的业务日标识，限制长度；拒绝时不建库且不回显。
 - F2：start/end 限制长度；错误只报告 ISO 时间格式，不包含输入。
 - F3：reconcile 在打开可写数据库前解析时间；collect 在成功采集后才写库，evaluate 在验证指标和窗口后才写库。
-- F4：trigger 归一化到 scheduled/manual/retry/unknown，未知摘要最多 48 个受限字符，异常不回显原值。
+- F4：trigger 归一化到 scheduled/manual/retry/unknown，未知值仅以 SHA-256 哈希引用入库，异常不回显原值。
 - F5：runs 跟随 nextCursor 分页、按 ID 去重，记录实际页数；无法跟完时保留 truncated 标志。
 - F6：A01 定义补充公式说明、来源字段、证据索引、业务日窗口/时区、纳排及缺失规则，阈值和 owner 标记待指定并指向基线 §9。
 - F7：每项结果记录 grace/pending、非 scheduled/unplanned 等排除类别和数量；报告显示排除数。
@@ -57,20 +61,20 @@ report `--json` 的 `model` 是 Markdown 的超集，只多纯结构字段（fre
 - F10：report JSON model 只增加结构化字段；正文、凭据和运行输出均不进入 model。
 - F11：doctor 不写台账；Python 字节码缓存是已忽略且已说明的预期副作用。
 - F12：A01 按受控业务日窗口筛 occurrence，窗口外记录不计入任何分子或分母；空窗口为 N/A。
-- F13：采集完整性按 automation 传给 reconcile；截断或缺采集时已过 grace 的缺记录槽位为 unknown，完整采集才判 missed；报告展示页数和截断提示。
+- F13：采集完整性按槽位的 grace 时间界与数据库截断列判定；报告保存并展示每槽位的证据时间和状态。
 - F14：操作者再次评估有迟到证据的同一窗口时重算；新结果不同时保留 supersedes 与 revision_reason。不会自动扫描、触发重算或重算其他窗口。
 
 ## 验证
 
-合成 fixture 测试覆盖 14 项修复：窗口/时间参数安全与失败先校验、trigger 约束和摘要、run 分页及去重、指标定义字段、排除与证据引用、usage 哈希、结构化报告、doctor 台账只读、按窗口筛选、截断采集 unknown 与完整采集 missed、迟到结果修订，以及原有 fired/missed、幂等、零分母、样本不足、manual 隔离和 Asia/Shanghai grace 槽位。
+合成 fixture 测试覆盖前序修复及 G1–G6：槽位级完整性证据、损坏观测计数和 unknown、未知 trigger 哈希、异常脱敏、无 ID 去重、数据库截断列权威，以及原有 fired/missed、幂等、零分母、样本不足、manual 隔离和 Asia/Shanghai grace 槽位。
 另以 `tests/fixtures/report-model.json` 运行 `uv run orca-ops report --fixture tests/fixtures/report-model.json --json`，首行标识和 A01 输出正确，fixture 中额外放置的标题/正文哨兵被报告投影丢弃。
 
 完整测试真实输出：
 
 ```text
 uv run pytest
-..........................                                               [100%]
-26 passed in 0.51s
+................................                                         [100%]
+32 passed in 1.00s
 ```
 
 验收命令 `uv run orca-ops doctor --json` 与 `uv run orca-ops report --json` 均可运行。doctor 实际输出状态 `ok`、CLI 可用、plan_count=2、metric_ids=A01/DQ01、coverage=1/1；运行前后台账 SHA-256 相同（`doctor_ledger_hash_unchanged=True`）。report 只读打开台账，实际 Markdown 首行是 `ops_run_freshness | DQ01 100% (1/1) | last_success=2026-12-18T16:39:13.904652+00:00 | coverage=1/1 | fresh`。

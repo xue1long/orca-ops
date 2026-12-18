@@ -5,7 +5,6 @@ import json
 import hashlib
 import shutil
 import subprocess
-import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -98,7 +97,8 @@ def project_run(record: dict[str, Any]) -> dict[str, Any]:
             kind = "unknown"
         projected["trigger"] = kind
         if kind == "unknown":
-            projected["trigger_summary"] = re.sub(r"[^A-Za-z0-9 _.-]", "?", original)[:48]
+            raw = json.dumps(original, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            projected["triggerSummaryHash"] = hashlib.sha256(raw).hexdigest()
     return projected
 
 
@@ -152,12 +152,14 @@ def collect_runs(automation_id: str) -> CollectedRuns:
         for record in records:
             if not isinstance(record, dict):
                 continue
+            projected_record = project_run(record)
             identity = str(record.get("id", ""))
-            if identity and identity in seen:
+            if not identity:
+                identity = "sha256:" + hashlib.sha256(json.dumps(projected_record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+            if identity in seen:
                 continue
-            if identity:
-                seen.add(identity)
-            projected.append(project_run(record))
+            seen.add(identity)
+            projected.append(projected_record)
         next_cursor = payload.get("nextCursor") if isinstance(payload, dict) else None
         explicit_more = bool(isinstance(payload, dict) and (payload.get("hasMore") or payload.get("truncated")))
         if next_cursor:

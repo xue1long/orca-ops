@@ -30,7 +30,7 @@ def _readonly_db(path: Path) -> sqlite3.Connection | None:
 def _freshness(db: sqlite3.Connection | None) -> dict[str, Any]:
     required = 1
     if db is None:
-        return {"n": 0, "d": required, "ratio": "N/A", "last_success": "missing", "coverage": "0/1", "quality": "missing"}
+        return {"n": 0, "d": required, "ratio": "N/A", "last_success": "missing", "coverage": "0/1", "quality": "missing", "observation_parse_failures": 0, "parse_failure_automation_ids": []}
     observations = rows(db, "observations")
     count = len(observations)
     latest = _latest_collections(observations)
@@ -38,9 +38,22 @@ def _freshness(db: sqlite3.Connection | None) -> dict[str, Any]:
     truncated = any(item["truncated"] for item in latest.values())
     pages_fetched = sum(item["pages_fetched"] for item in latest.values())
     state = "truncated" if truncated else ("fresh" if count else "missing")
+    failures = _parse_failure_summary(observations)
     return {"n": int(count > 0), "d": required, "ratio": "100%" if count else "N/A",
             "last_success": last_success or "missing", "coverage": f"{int(count > 0)}/1", "quality": state,
-            "truncated": truncated, "pages_fetched": pages_fetched}
+            "truncated": truncated, "pages_fetched": pages_fetched, **failures}
+
+
+def _parse_failure_summary(observations: list[dict[str, Any]]) -> dict[str, Any]:
+    failed_ids = set()
+    count = 0
+    for item in observations:
+        try:
+            json.loads(item["payload_json"])
+        except (json.JSONDecodeError, TypeError):
+            count += 1
+            failed_ids.add(str(item.get("automation_id", "unknown")))
+    return {"observation_parse_failures": count, "parse_failure_automation_ids": sorted(failed_ids)}
 
 
 def _latest_collections(observations: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -82,13 +95,18 @@ def _emit(value: Any, as_json: bool) -> None:
 
 def _project_report_model(raw: dict[str, Any]) -> dict[str, Any]:
     """Allowlist synthetic report input too, so fixture data cannot echo arbitrary text."""
-    freshness_fields = ("n", "d", "ratio", "last_success", "coverage", "quality", "truncated", "pages_fetched")
+    freshness_fields = ("n", "d", "ratio", "last_success", "coverage", "quality", "truncated", "pages_fetched", "observation_parse_failures", "parse_failure_automation_ids")
     metric_fields = ("metric_id", "metric_version", "window", "n", "d", "status", "as_of", "evidence_refs")
-    return {"as_of": raw.get("as_of", "unknown"),
+    model = {"as_of": raw.get("as_of", "unknown"),
             "freshness": {key: raw["freshness"][key] for key in freshness_fields if key in raw.get("freshness", {})},
             "metrics": [{key: metric[key] for key in metric_fields if key in metric} for metric in raw.get("metrics", []) if isinstance(metric, dict)],
             "occurrence_summary": [{key: item[key] for key in ("automation_id", "generated", "fired", "skipped_precheck", "missed", "pending", "unknown") if key in item} for item in raw.get("occurrence_summary", []) if isinstance(item, dict)],
             "additional_runs": [{key: item[key] for key in ("automation_id", "evidence_ref", "occurrence_kind", "status") if key in item} for item in raw.get("additional_runs", []) if isinstance(item, dict)]}
+    if "collection" in raw:
+        model["collection"] = {key: raw["collection"][key] for key in ("pages_fetched", "truncated", "complete", "observation_parse_failures", "parse_failure_automation_ids") if key in raw["collection"]}
+    if "completeness_evidence" in raw:
+        model["completeness_evidence"] = [{key: item[key] for key in ("automation_id", "scheduled_at", "status", "completeness_observed_at", "completeness_truncated") if key in item} for item in raw["completeness_evidence"] if isinstance(item, dict)]
+    return model
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -135,30 +153,26 @@ def main(argv: list[str] | None = None) -> int:
             plans = load_plans(config_dir / "plans.toml")
             db = init_db(args.db)
             observed = []
-            collection_by_automation: dict[str, tuple[str, bool]] = {}
+            collection_observations = []
             observation_rows = rows(db, "observations")
             for item in observation_rows:
                 try:
                     payload = json.loads(item["payload_json"])
                     observed.append(payload)
-                    automation_id = payload.get("automationId", payload.get("id"))
-                    if automation_id is not None:
-                        automation_id = str(automation_id)
-                        observed_at = str(item.get("observed_at", ""))
-                        truncated = bool(item.get("truncated") or payload.get("collection_truncated"))
-                        prior = collection_by_automation.get(automation_id)
-                        if prior is None or observed_at > prior[0]:
-                            collection_by_automation[automation_id] = (observed_at, truncated)
-                        elif observed_at == prior[0] and truncated:
-                            collection_by_automation[automation_id] = (observed_at, True)
+                    automation_id = str(item.get("automation_id", payload.get("automationId", payload.get("id", "unknown"))))
+                    collection_observations.append({"automation_id": automation_id,
+                        "observed_at": str(item.get("observed_at", "")),
+                        # Database column is authoritative; payload is compatibility-only.
+                        "truncated": bool(item.get("truncated"))})
                 except json.JSONDecodeError:
-                    continue
-            complete_automation_ids = {automation_id for automation_id, (_, truncated) in collection_by_automation.items() if not truncated}
-            occ = build_expected_occurrences(plans, (start, end), observed, collection_complete=complete_automation_ids)
+                    collection_observations.append({"automation_id": str(item.get("automation_id", "unknown")),
+                        "observed_at": str(item.get("observed_at", "")), "truncated": True,
+                        "parse_failed": True})
+            occ = build_expected_occurrences(plans, (start, end), observed, collection_observations=collection_observations)
             remove_empty_unplanned_rows(db)
             written = upsert_occurrences(db, occ)
             db.close()
-            _emit({"occurrences_upserted": written}, args.json)
+            _emit({"occurrences_upserted": written, **_parse_failure_summary(observation_rows)}, args.json)
             return 0
         if args.command == "evaluate":
             definitions = load_metrics(config_dir / "metrics.toml")
@@ -212,7 +226,9 @@ def main(argv: list[str] | None = None) -> int:
                 extras = [item for item in occurrences if not item.get("planned")]
                 model = {"as_of": datetime.now(timezone.utc).isoformat(), "metrics": metrics, "freshness": _freshness(db),
                          "collection": _collection_summary(db),
-                         "occurrence_summary": summaries, "additional_runs": extras}
+                         "occurrence_summary": summaries,
+                         "completeness_evidence": [{key: item.get(key) for key in ("automation_id", "scheduled_at", "status", "completeness_observed_at", "completeness_truncated")} for item in occurrences if item.get("planned")],
+                         "additional_runs": extras}
                 if db:
                     db.close()
             markdown = render(model)
@@ -243,7 +259,8 @@ def _collection_summary(db: sqlite3.Connection | None) -> dict[str, Any]:
     latest = _latest_collections(observations)
     pages = sum(item["pages_fetched"] for item in latest.values())
     truncated = any(item["truncated"] for item in latest.values())
-    return {"pages_fetched": pages, "truncated": truncated, "complete": bool(observations) and not truncated}
+    return {"pages_fetched": pages, "truncated": truncated, "complete": bool(observations) and not truncated,
+            **_parse_failure_summary(observations)}
 
 
 if __name__ == "__main__":
