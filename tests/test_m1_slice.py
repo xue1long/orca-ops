@@ -581,6 +581,13 @@ def test_f6_metric_definition_has_window_sources_inclusion_threshold_and_owner()
     assert "grace_until" in definition["inclusion_rule"] and "待指定" in definition["owner"]
 
 
+def test_slice2_a02_inclusion_rule_stands_alone_on_missing_start_evidence():
+    inclusion_rule = load_metrics(ROOT / "config/metrics.toml")["A02"]["inclusion_rule"]
+    assert "status=fired" in inclusion_rule
+    assert "remain in the denominator" in inclusion_rule
+    assert "startedAt" in inclusion_rule and "dispatchedAt" in inclusion_rule and "launchedAt" in inclusion_rule
+
+
 def test_f7_f8_pending_exclusions_are_separate_and_denominator_evidence_is_kept():
     items = [
         {"occurrence_key": "due", "scheduled_at": "2026-12-19T00:00:00Z", "status": "missed", "planned": 1, "pending": 0, "occurrence_kind": "scheduled", "evidence_ref": "slot:due"},
