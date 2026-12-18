@@ -5,6 +5,7 @@ import json
 import hashlib
 import shutil
 import subprocess
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -25,8 +26,15 @@ FIELDS_ERROR = ("code", "type", "status", "name")
 FIELDS_USAGE = (
     "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
     "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "estimatedCostSource",
-    "status", "provider", "model", "unavailableReason",
+    "status", "provider", "model", "unavailableReason", "providerSessionId", "attribution",
 )
+
+
+class CollectedRuns(list[dict[str, Any]]):
+    def __init__(self, records: list[dict[str, Any]], *, truncated: bool, pages_fetched: int):
+        super().__init__(records)
+        self.truncated = truncated
+        self.pages_fetched = pages_fetched
 
 
 def run_orca_json(args: list[str]) -> tuple[int, Any]:
@@ -75,6 +83,22 @@ def project_run(record: dict[str, Any]) -> dict[str, Any]:
         if key in record and record[key] is not None:
             raw = json.dumps(record[key], sort_keys=True, separators=(",", ":")).encode("utf-8")
             projected[f"{key}Hash"] = hashlib.sha256(raw).hexdigest()
+    usage = projected.get("usage")
+    if usage:
+        for key in ("providerSessionId", "attribution"):
+            raw_value = usage.pop(key, None)
+            if raw_value is not None:
+                raw = json.dumps(raw_value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                usage[f"{key}Hash"] = hashlib.sha256(raw).hexdigest()
+    if "trigger" in projected:
+        original = str(projected["trigger"])
+        try:
+            kind = occurrence_kind_from_trigger(original)
+        except ValueError:
+            kind = "unknown"
+        projected["trigger"] = kind
+        if kind == "unknown":
+            projected["trigger_summary"] = re.sub(r"[^A-Za-z0-9 _.-]", "?", original)[:48]
     return projected
 
 
@@ -86,7 +110,7 @@ def occurrence_kind_from_trigger(trigger: str) -> str:
         return "manual"
     if "schedule" in value or "cron" in value or "time" in value:
         return "scheduled"
-    raise ValueError(f"unrecognized automation trigger: {trigger}")
+    raise ValueError("unrecognized automation trigger")
 
 
 def occurrence_status_from_run(status: str, precheck: dict[str, Any] | None = None) -> str:
@@ -106,20 +130,50 @@ def occurrence_status_from_run(status: str, precheck: dict[str, Any] | None = No
     return "unknown"
 
 
-def collect_runs(automation_id: str) -> list[dict[str, Any]]:
-    code, payload = run_orca_json(["automations", "runs", "--id", automation_id])
-    if code:
-        raise RuntimeError(f"orca automations runs failed with exit code {code}")
-    payload = _result_payload(payload)
-    truncated = bool(isinstance(payload, dict) and (payload.get("truncated") or payload.get("hasMore") or payload.get("nextCursor")))
-    records = payload if isinstance(payload, list) else payload.get("runs", []) if isinstance(payload, dict) else None
-    if not isinstance(records, list):
-        raise RuntimeError("orca automations runs JSON has no runs list")
-    projected = [project_run(record) for record in records if isinstance(record, dict)]
+def collect_runs(automation_id: str) -> CollectedRuns:
+    projected = []
+    seen: set[str] = set()
+    cursor = None
+    seen_cursors: set[str] = set()
+    pages = 0
+    truncated = False
+    while True:
+        args = ["automations", "runs", "--id", automation_id]
+        if cursor:
+            args.extend(["--cursor", cursor])
+        code, payload = run_orca_json(args)
+        if code:
+            raise RuntimeError(f"orca automations runs failed with exit code {code}")
+        payload = _result_payload(payload)
+        records = payload if isinstance(payload, list) else payload.get("runs", []) if isinstance(payload, dict) else None
+        if not isinstance(records, list):
+            raise RuntimeError("orca automations runs JSON has no runs list")
+        pages += 1
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            identity = str(record.get("id", ""))
+            if identity and identity in seen:
+                continue
+            if identity:
+                seen.add(identity)
+            projected.append(project_run(record))
+        next_cursor = payload.get("nextCursor") if isinstance(payload, dict) else None
+        explicit_more = bool(isinstance(payload, dict) and (payload.get("hasMore") or payload.get("truncated")))
+        if next_cursor:
+            next_cursor = str(next_cursor)
+            if next_cursor in seen_cursors:
+                truncated = True
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+            continue
+        truncated = explicit_more
+        break
     for item in projected:
         item["collection_truncated"] = truncated
-        item["pages_fetched"] = 1
-    return projected
+        item["pages_fetched"] = pages
+    return CollectedRuns(projected, truncated=truncated, pages_fetched=pages)
 
 
 def collect_automations() -> list[dict[str, Any]]:

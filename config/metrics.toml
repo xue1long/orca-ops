@@ -1,9 +1,16 @@
 [metrics.A01]
 formula = "confirmed_fired_occurrences / N_expected"
 version = "1.0"
-window = "configured UTC interval"
+definition = "Fraction of confirmed fired scheduled occurrences among due scheduled slots in a business-local calendar day."
+source_fields = ["expected_occurrences.occurrence_kind", "planned", "pending", "status", "scheduled_at", "evidence_ref"]
+evidence_index = "expected_occurrences.evidence_ref (orca-run:<run-id>); denominator slots are identified by occurrence_key and occurrence_id"
+window = "YYYY-MM-DD IANA timezone business-local day; interval converted to UTC for slot membership and storage"
+timezone = "Business timezone declared by the plan; UTC interval boundaries are derived from local midnight"
+inclusion_rule = "Only planned scheduled slots in the selected window whose grace_until has passed (pending=false) enter the denominator; manual, retry, unplanned, future, and grace-period slots are excluded."
 missing_rule = "unknown; never impute"
 minimum_sample = 1
+threshold = "待指定；基线 §9 开放项"
+owner = "待指定；基线 §9 开放项"
 
 [metrics.DQ01]
 formula = "successful_required_sources / required_sources"

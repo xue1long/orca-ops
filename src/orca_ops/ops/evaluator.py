@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+import re
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 
 
@@ -11,11 +13,40 @@ class MetricError(ValueError):
     pass
 
 
+def window_bounds(window: str) -> tuple[datetime, datetime]:
+    """Parse a controlled business-day window label into a UTC interval."""
+    if len(window) > 64:
+        raise MetricError("invalid window identifier")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2} [A-Za-z0-9_+./-]{1,50}", window):
+        raise MetricError("invalid window identifier")
+    parts = window.split(" ")
+    try:
+        day = date.fromisoformat(parts[0])
+        zone = ZoneInfo(parts[1])
+    except (ValueError, ZoneInfoNotFoundError):
+        raise MetricError("invalid window identifier") from None
+    start = datetime.combine(day, time.min, zone).astimezone(timezone.utc)
+    end = datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(timezone.utc)
+    return start, end
+
+
 def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str, Any] | None = None, *, window: str = "unspecified", as_of: str | None = None) -> dict[str, Any]:
     if metric_id != "A01":
         raise MetricError(f"unknown or unimplemented metric_id: {metric_id}")
     definition = definition or {"version": "1.0", "minimum_sample": 1}
-    relevant = [item for item in results
+    start, end = window_bounds(window)
+    in_window = []
+    for item in results:
+        stamp = item.get("scheduled_at") or item.get("due_at")
+        if not stamp:
+            continue
+        try:
+            instant = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if instant.tzinfo is not None and start <= instant.astimezone(timezone.utc) < end:
+            in_window.append(item)
+    relevant = [item for item in in_window
                 if item.get("occurrence_kind", "scheduled") == "scheduled"
                 and item.get("planned", 1)
                 and not item.get("pending", 0)
@@ -23,7 +54,20 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
     d = len(relevant)
     n = sum(item["status"] == "fired" for item in relevant)
     unknown = sum(item["status"] == "unknown" for item in relevant)
-    exclusions = ["unknown occurrence status excluded from confirmed numerator"] if unknown else []
+    exclusions = []
+    exclusion_groups = {
+        "pending_or_in_grace": [item for item in in_window if item.get("occurrence_kind", "scheduled") == "scheduled"
+                                 and item.get("planned", 1) and item.get("pending", 0)],
+        "non_scheduled_or_unplanned": [item for item in in_window if item.get("occurrence_kind", "scheduled") != "scheduled"
+                                        or not item.get("planned", 1)],
+        "unsupported_occurrence_status": [item for item in in_window if item.get("occurrence_kind", "scheduled") == "scheduled"
+                                           and item.get("planned", 1) and not item.get("pending", 0)
+                                           and item.get("status") not in {"expected", "fired", "skipped_precheck", "missed", "unknown"}],
+    }
+    for reason, excluded in exclusion_groups.items():
+        if excluded:
+            exclusions.append({"reason": reason, "count": len(excluded),
+                               "occurrence_refs": sorted(str(item.get("occurrence_key") or item.get("occurrence_id") or "unknown") for item in excluded)})
     if d == 0:
         status, n_value, d_value = "N/A", None, 0
     elif unknown:
@@ -32,9 +76,16 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
         status, n_value, d_value = "INSUFFICIENT_BASELINE", n, d
     else:
         status, n_value, d_value = "n/d", n, d
-    refs = sorted({item["evidence_ref"] for item in relevant if item.get("evidence_ref")})
+    refs = sorted({ref for item in relevant
+                   for ref in (item.get("evidence_ref"),
+                               f"occurrence:{item.get('occurrence_key')}" if item.get("occurrence_key") else None,
+                               f"occurrence:{item.get('occurrence_id')}" if item.get("occurrence_id") else None)
+                   if ref})
+    has_late_evidence = any(bool(item.get("late")) for item in in_window)
     stamp = as_of or datetime.now(timezone.utc).isoformat()
-    result_fingerprint = json.dumps([metric_id, definition["version"], window, n_value, d_value, status, refs], separators=(",", ":"))
+    result_fingerprint = json.dumps([metric_id, definition["version"], window, n_value, d_value, status, refs, exclusions], separators=(",", ":"))
     result_id = hashlib.sha256(result_fingerprint.encode()).hexdigest()
     return {"result_id": result_id, "metric_id": metric_id, "window": window, "n": n_value, "d": d_value,
-            "exclusions": exclusions, "status": status, "as_of": stamp, "metric_version": definition["version"], "evidence_refs": refs}
+            "exclusions": exclusions, "exclusion_count": sum(item["count"] for item in exclusions),
+            "unknown_count": unknown, "has_late_evidence": has_late_evidence,
+            "status": status, "as_of": stamp, "metric_version": definition["version"], "evidence_refs": refs}

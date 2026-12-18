@@ -1,9 +1,11 @@
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from orca_ops.adapters.orca_cli import occurrence_kind_from_trigger, occurrence_status_from_run, project_run
+from orca_ops.adapters import orca_cli
 from orca_ops.config import ConfigError, load_metrics, load_plans
 from orca_ops.cli import main
 from orca_ops.ops.evaluator import MetricError, evaluate
@@ -24,7 +26,7 @@ def test_a_normal_fire_and_b_missed_are_counted():
     occurrences = build_expected_occurrences(plans(), ("2026-12-19T09:00:00Z", "2026-12-19T11:00:00Z"),
         [{"id": "run1", "automationId": "a1", "scheduledFor": "2026-12-19T09:00:00Z", "startedAt": "2026-12-19T09:01:00Z", "trigger": "scheduled", "status": "completed"}], as_of="2026-12-19T12:00:00Z")
     assert [o["status"] for o in occurrences] == ["fired", "missed"]
-    result = evaluate("A01", occurrences, {"version": "1.0", "minimum_sample": 1}, window="day", as_of="2026-12-19T12:00:00Z")
+    result = evaluate("A01", occurrences, {"version": "1.0", "minimum_sample": 1}, window="2026-12-19 UTC", as_of="2026-12-19T12:00:00Z")
     assert (result["n"], result["d"], result["status"]) == (1, 2, "n/d")
 
 
@@ -33,7 +35,7 @@ def test_c_replay_is_idempotent():
     item = build_expected_occurrences(plans(), ("2026-12-19T09:00:00Z", "2026-12-19T10:00:00Z"), as_of="2026-12-19T12:00:00Z")[0]
     upsert_occurrences(db, [item, item])
     assert len(rows(db, "expected_occurrences")) == 1
-    assert evaluate("A01", rows(db, "expected_occurrences"), window="day")["d"] == 1
+    assert evaluate("A01", rows(db, "expected_occurrences"), window="2026-12-19 UTC")["d"] == 1
 
 
 def test_d_truncated_pagination_is_visible():
@@ -49,8 +51,8 @@ def test_e_late_event_marks_occurrence_and_preserves_revision():
     occurrence = build_expected_occurrences(p, ("2026-12-19T09:00:00Z", "2026-12-19T10:00:00Z"),
         [{"id": "late", "automationId": "a1", "scheduledFor": "2026-12-19T09:00:00Z", "startedAt": "2026-12-19T11:00:00Z", "trigger": "scheduled", "status": "completed"}], as_of="2026-12-19T12:00:00Z")[0]
     assert occurrence["late"] == 1
-    old = evaluate("A01", [{**occurrence, "status": "missed"}], window="day", as_of="2026-12-19T10:00:00Z")
-    new = evaluate("A01", [occurrence], window="day", as_of="2026-12-19T12:00:00Z")
+    old = evaluate("A01", [{**occurrence, "status": "missed"}], window="2026-12-19 UTC", as_of="2026-12-19T10:00:00Z")
+    new = evaluate("A01", [occurrence], window="2026-12-19 UTC", as_of="2026-12-19T12:00:00Z")
     new["supersedes"] = old["result_id"]
     new["revision_reason"] = "late occurrence evidence arrived; recomputed affected window"
     db = init_db(":memory:")
@@ -62,7 +64,7 @@ def test_e_late_event_marks_occurrence_and_preserves_revision():
 
 
 def test_f_zero_denominator_is_na_not_zero_or_hundred_percent():
-    result = evaluate("A01", [], window="empty")
+    result = evaluate("A01", [], window="2026-12-19 UTC")
     markdown = render({"freshness": {}, "metrics": [result]})
     assert result["status"] == "N/A"
     assert "N/A" in markdown
@@ -70,7 +72,7 @@ def test_f_zero_denominator_is_na_not_zero_or_hundred_percent():
 
 
 def test_g_insufficient_baseline_is_explicit():
-    result = evaluate("A01", [{"status": "fired", "evidence_ref": "run:x"}], {"version": "1.0", "minimum_sample": 3})
+    result = evaluate("A01", [{"status": "fired", "evidence_ref": "run:x", "scheduled_at": "2026-12-19T00:00:00Z"}], {"version": "1.0", "minimum_sample": 3}, window="2026-12-19 UTC")
     assert result["status"] == "INSUFFICIENT_BASELINE"
 
 
@@ -93,7 +95,7 @@ def test_h_run_projection_drops_body_title_and_credentials_before_persistence():
 
 
 def test_i_report_has_fixed_top_row_and_metric_fields():
-    result = evaluate("A01", [{"status": "fired", "evidence_ref": "orca-run:r1"}], window="day", as_of="2026-12-19T12:00:00Z")
+    result = evaluate("A01", [{"status": "fired", "evidence_ref": "orca-run:r1", "scheduled_at": "2026-12-19T00:00:00Z"}], window="2026-12-19 UTC", as_of="2026-12-19T12:00:00Z")
     report = render({"freshness": {"n": 1, "d": 1, "ratio": "100%", "last_success": "now", "coverage": "1/1", "quality": "fresh"}, "metrics": [result]})
     assert report.splitlines()[0].startswith("ops_run_freshness")
     for expected in ("Window:", "n/d:", "as_of:", "Definition version:", "orca-run:r1"):
@@ -133,7 +135,7 @@ def test_manual_run_is_extra_and_does_not_contaminate_scheduled_a01():
     assert len(occurrences) == 2
     assert occurrences[0]["status"] == "missed"
     assert occurrences[1]["occurrence_kind"] == "manual" and occurrences[1]["planned"] is False
-    result = evaluate("A01", occurrences, window="hour")
+    result = evaluate("A01", occurrences, window="2026-12-19 UTC")
     assert (result["n"], result["d"]) == (0, 1)
 
 
@@ -145,6 +147,151 @@ def test_grace_pending_and_asia_shanghai_slots_are_utc():
     assert len(inside_grace) == 1
     assert inside_grace[0]["scheduled_at"] == "2026-12-18T19:07:00+00:00"
     assert inside_grace[0]["status"] == "expected" and inside_grace[0]["pending"] is True
+
+
+def test_f1_window_rejects_free_text_without_creating_database(tmp_path, capsys):
+    db = tmp_path / "ledger.sqlite"
+    assert main(["--db", str(db), "evaluate", "--window", "PRIVATE_WINDOW_SENTINEL"]) == 2
+    assert not db.exists()
+    assert "PRIVATE_WINDOW_SENTINEL" not in capsys.readouterr().err
+
+
+def test_f2_f3_bad_timestamps_are_sanitized_and_fail_before_database(tmp_path, capsys):
+    db = tmp_path / "ledger.sqlite"
+    assert main(["--db", str(db), "reconcile", "--start", "BAD_START_SENTINEL", "--end", "2026-12-19T00:00:00Z"]) == 2
+    message = capsys.readouterr().err
+    assert "BAD_START_SENTINEL" not in message and "valid ISO time" in message
+    assert not db.exists()
+    assert main(["--db", str(db), "reconcile", "--start", "2026-12-19T00:00:00Z", "--end", "PRIVATE_END_SENTINEL"]) == 2
+    assert "PRIVATE_END_SENTINEL" not in capsys.readouterr().err
+    assert not db.exists()
+
+
+def test_f4_unknown_trigger_is_scrubbed_and_error_does_not_echo():
+    sentinel = "x" * 80 + "☃PRIVATE_TRIGGER_SENTINEL"
+    projected = project_run({"id": "r", "trigger": sentinel})
+    serialized = json.dumps(projected)
+    assert projected["trigger"] == "unknown"
+    assert len(projected["trigger_summary"]) <= 48
+    assert sentinel not in serialized and "PRIVATE_TRIGGER_SENTINEL" not in serialized
+    with pytest.raises(ValueError) as exc:
+        occurrence_kind_from_trigger(sentinel)
+    assert sentinel not in str(exc.value)
+
+
+def test_f5_run_pages_follow_cursors_deduplicate_and_report_truncation(monkeypatch):
+    answers = iter([
+        {"runs": [{"id": "r1", "trigger": "scheduled"}], "nextCursor": "cursor-2"},
+        {"runs": [{"id": "r1", "trigger": "scheduled"}, {"id": "r2", "trigger": "manual"}], "truncated": True},
+    ])
+    calls = []
+    def fake(args):
+        calls.append(args)
+        return 0, next(answers)
+    monkeypatch.setattr(orca_cli, "run_orca_json", fake)
+    collected = orca_cli.collect_runs("a1")
+    assert len(calls) == 2 and "--cursor" in calls[1] and calls[1][-1] == "cursor-2"
+    assert [item["id"] for item in collected] == ["r1", "r2"]
+    assert all(item["pages_fetched"] == 2 and item["collection_truncated"] for item in collected)
+
+
+def test_f6_metric_definition_has_window_sources_inclusion_threshold_and_owner():
+    definition = load_metrics(ROOT / "config/metrics.toml")["A01"]
+    assert all(key in definition for key in ("definition", "source_fields", "evidence_index", "timezone", "inclusion_rule", "threshold", "owner"))
+    assert "grace_until" in definition["inclusion_rule"] and "待指定" in definition["owner"]
+
+
+def test_f7_f8_pending_exclusions_are_separate_and_denominator_evidence_is_kept():
+    items = [
+        {"occurrence_key": "due", "scheduled_at": "2026-12-19T00:00:00Z", "status": "missed", "planned": 1, "pending": 0, "occurrence_kind": "scheduled", "evidence_ref": "slot:due"},
+        {"occurrence_key": "grace", "scheduled_at": "2026-12-19T01:00:00Z", "status": "expected", "planned": 1, "pending": 1},
+        {"occurrence_key": "unk", "scheduled_at": "2026-12-19T02:00:00Z", "status": "unknown", "planned": 1, "pending": 0, "occurrence_kind": "scheduled", "evidence_ref": "slot:unk"},
+    ]
+    result = evaluate("A01", items, window="2026-12-19 UTC")
+    assert result["d"] == 2 and result["unknown_count"] == 1
+    assert result["exclusion_count"] == 1 and result["exclusions"][0]["reason"] == "pending_or_in_grace"
+    assert result["evidence_refs"] == ["occurrence:due", "occurrence:unk", "slot:due", "slot:unk"]
+    assert "Excluded: 1" in render({"metrics": [result]})
+
+
+def test_f9_usage_provider_ids_are_hashed():
+    projected = project_run({"id": "r", "usage": {"providerSessionId": "PRIVATE_USAGE_SESSION", "attribution": "PRIVATE_USAGE_ATTR"}})
+    encoded = json.dumps(projected)
+    assert "PRIVATE_USAGE" not in encoded
+    assert "providerSessionIdHash" in projected["usage"] and "attributionHash" in projected["usage"]
+
+
+def test_f10_report_model_is_structural_and_markdown_subset_is_clear():
+    model = {"as_of": "2026-12-19", "freshness": {"n": 1}, "metrics": [], "occurrence_summary": [], "additional_runs": []}
+    from orca_ops.cli import _project_report_model
+    projected = _project_report_model({**model, "body": "PRIVATE_BODY_SENTINEL"})
+    assert "PRIVATE_BODY_SENTINEL" not in json.dumps(projected)
+    assert "model is a superset of Markdown and adds only structural fields" in (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8")
+
+
+def test_f11_bytecode_cache_is_ignored_and_documented():
+    assert "__pycache__/" in (ROOT / ".gitignore").read_text(encoding="utf-8")
+    doc = (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8")
+    assert "不改台账" in doc and "__pycache__/" in doc
+
+
+def test_f12_evaluator_filters_business_day_and_excludes_outside_sentinel():
+    items = [
+        {"occurrence_key": "a", "scheduled_at": "2026-12-18T16:30:00Z", "status": "fired", "planned": 1, "pending": 0, "occurrence_kind": "scheduled", "evidence_ref": "run:in"},
+        {"occurrence_key": "b", "scheduled_at": "2026-12-19T16:30:00Z", "status": "missed", "planned": 1, "pending": 0, "occurrence_kind": "scheduled", "evidence_ref": "run:other-day"},
+        {"occurrence_key": "outside-sentinel", "scheduled_at": "2026-12-17T16:30:00Z", "status": "fired", "planned": 1, "pending": 0, "occurrence_kind": "scheduled", "evidence_ref": "PRIVATE_OUTSIDE_SENTINEL"},
+    ]
+    day1 = evaluate("A01", items, window="2026-12-19 Asia/Shanghai")
+    day2 = evaluate("A01", items, window="2026-12-20 Asia/Shanghai")
+    empty = evaluate("A01", items, window="2026-12-21 Asia/Shanghai")
+    assert (day1["n"], day1["d"]) == (1, 1) and (day2["n"], day2["d"]) == (0, 1)
+    assert empty["d"] == 0 and empty["status"] == "N/A"
+    assert "PRIVATE_OUTSIDE_SENTINEL" not in json.dumps([day1, day2, empty])
+
+
+def test_f13_truncated_collection_gap_is_unknown_complete_gap_is_missed():
+    window = ("2026-12-19T09:00:00Z", "2026-12-19T10:00:00Z")
+    partial = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z", collection_complete=False)
+    complete = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z", collection_complete=True)
+    assert partial[0]["status"] == "unknown" and partial[0]["status"] != "missed"
+    assert complete[0]["status"] == "missed"
+    doc = (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8")
+    assert "pages_fetched" in doc and "数据可能不完整" in doc
+
+
+def test_f13_cli_passes_truncated_observation_state_into_reconciliation(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    upsert_observations(db, [{"id": "a1", "source_id": "a1", "automationId": plans()[0]["automation_id"],
+                              "observed_at": "2020-01-01T12:00:00Z", "collection_truncated": True,
+                              "pages_fetched": 2}], truncated=True, pages_fetched=2)
+    db.close()
+    assert main(["--db", str(db_path), "reconcile", "--start", "2020-01-01T09:00:00Z", "--end", "2020-01-01T10:00:00Z"]) == 0
+    db = init_db(db_path)
+    reconciled = rows(db, "expected_occurrences")
+    assert reconciled and reconciled[0]["status"] == "unknown"
+    db.close()
+
+
+def test_f14_late_event_evaluate_revision_persists_reason(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    old_occurrence = {"occurrence_key": "late-slot", "occurrence_id": "a1|1|2026-12-19T09:00:00+00:00", "automation_id": "a1", "schedule_revision": "1", "scheduled_at": "2026-12-19T09:00:00+00:00", "due_at": "2026-12-19T09:00:00+00:00", "timezone": "UTC", "occurrence_kind": "scheduled", "status": "missed", "occurred_at": None, "evidence_ref": None, "late": 0, "grace_until": "2026-12-19T09:05:00+00:00", "pending": 0, "planned": 1}
+    upsert_occurrences(db, [old_occurrence])
+    db.close()
+    assert main(["--db", str(db_path), "evaluate", "--window", "2026-12-19 UTC"]) == 0
+    db = init_db(db_path)
+    previous = rows(db, "metric_results")[0]
+    revised = {**old_occurrence, "status": "fired", "occurred_at": "2026-12-19T11:00:00+00:00", "evidence_ref": "orca-run:late-run", "late": 1}
+    db = init_db(db_path)
+    upsert_occurrences(db, [revised])
+    db.close()
+    assert main(["--db", str(db_path), "evaluate", "--window", "2026-12-19 UTC"]) == 0
+    db = init_db(db_path)
+    saved = rows(db, "metric_results")
+    assert len(saved) == 2 and saved[-1]["supersedes"] == previous["result_id"]
+    assert "late occurrence" in saved[-1]["revision_reason"]
+    db.close()
 
 
 def test_report_cli_projects_synthetic_input(capsys):

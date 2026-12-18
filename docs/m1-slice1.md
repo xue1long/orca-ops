@@ -4,7 +4,7 @@
 
 本片实现 Orca Automation 元数据与 run 记录的只读采集、字段白名单投影、SQLite 幂等台账、版本化计划对账、A01、DQ01 新鲜度行和只读 Markdown 报告。`orca-ops` CLI 是台账的唯一写入入口；`doctor` 与 `report` 只读。运行时依赖只有 Windows 时区数据库包 `tzdata`，指标与计划用 stdlib `tomllib` 读取。
 
-Automation 列表与 run JSON 在适配器内存中立即投影。run 投影逐层允许字段；`title`、`outputSnapshot.content`、`precheckResult.stdout/stderr/command`、任意 prompt/消息字段不落盘；`providerSessionId` 与 `attribution` 只存 SHA-256 引用。预检仅保留 `exitCode`、`timedOut`、`durationMs`。`completed` 对应 fired，`skipped_precheck` 对应 occurrence 状态 skipped_precheck；非零退出码或超时也映射为 skipped_precheck。缺状态为 unknown。
+Automation 列表与 run JSON 在适配器内存中立即投影。run 投影逐层允许字段；`title`、`outputSnapshot.content`、`precheckResult.stdout/stderr/command`、任意 prompt/消息字段不落盘。顶层 `providerSessionId` / `attribution`（目前真实 run 顶层没有这两个键）以及 `usage` 内的同名字段只存 SHA-256 引用，usage 引用字段名带 `Hash` 后缀。预检仅保留 `exitCode`、`timedOut`、`durationMs`。trigger 归一化为受限类别，未知 trigger 只存受限摘要。`completed` 对应 fired，`skipped_precheck` 对应 occurrence 状态 skipped_precheck；非零退出码或超时也映射为 skipped_precheck。缺状态为 unknown。
 
 ## 配置和口径
 
@@ -35,14 +35,42 @@ ops_run_freshness | DQ01 100% (1/1) | last_success=2026-12-18T16:39:13.904652+00
 
 freshness 行是 DQ01 展示，不是新增 MVP 指标。空台账会显示 `N/A`；0 分母不显示 0% 或 100%。grace 内未到期槽位显示 pending，不判 missed。报告显示每条指标的窗口、n/d、状态、as_of、定义版本和证据引用。
 
+`--window` 只接受 `YYYY-MM-DD IANA/Timezone` 业务日标识，例如 `2026-12-19 Asia/Shanghai`；计算先将本地日界转换为 UTC，再按 `scheduled_at` 归属槽位。空窗口为 d=0 / N/A，绝不回退到全台账。A01 分母只纳入已过 grace 的计划槽位；pending/grace 槽位记录为排除项，unknown 保持独立状态。结果证据引用含窗口内 occurrence 的 run 引用；槽位本身由稳定 occurrence key/ID 定位。
+
+report `--json` 的 `model` 是 Markdown 的超集，只多纯结构字段（freshness、采集页数/截断标记、occurrence 计数、标识和引用）；没有正文、凭据或运行输出。
+
+`doctor` 是只读操作，不改台账；Python 可能在工作区生成被 `.gitignore` 忽略的 `__pycache__/` 字节码缓存，这是预期的一次性副作用，不属于台账写入。
+
+采集 runs 会按 `nextCursor` 跟取全部页面并按 run ID 去重；结果记录真实 `pages_fetched`。若接口仍报告截断、缺少后续 cursor 或 cursor 异常，保留 `truncated=true`，报告显示页数并提示 A01 数据可能不完整。采集完整性传入对账：截断覆盖范围内没有运行记录的槽位是 unknown；只有完整采集时，已过 grace 且无记录才判 missed。
+
+## 本轮逐项修复
+
+- F1：窗口仅接受日期与 IANA 时区组成的业务日标识，限制长度；拒绝时不建库且不回显。
+- F2：start/end 限制长度；错误只报告 ISO 时间格式，不包含输入。
+- F3：reconcile 在打开可写数据库前解析时间；collect 在成功采集后才写库，evaluate 在验证指标和窗口后才写库。
+- F4：trigger 归一化到 scheduled/manual/retry/unknown，未知摘要最多 48 个受限字符，异常不回显原值。
+- F5：runs 跟随 nextCursor 分页、按 ID 去重，记录实际页数；无法跟完时保留 truncated 标志。
+- F6：A01 定义补充公式说明、来源字段、证据索引、业务日窗口/时区、纳排及缺失规则，阈值和 owner 标记待指定并指向基线 §9。
+- F7：每项结果记录 grace/pending、非 scheduled/unplanned 等排除类别和数量；报告显示排除数。
+- F8：结果引用窗口内分母 occurrence 的稳定 key/ID，并保留可用的 run 证据引用。
+- F9：usage 内 providerSessionId / attribution 仅以带 Hash 后缀的 SHA-256 引用持久化；顶层哈希路径保留。
+- F10：report JSON model 只增加结构化字段；正文、凭据和运行输出均不进入 model。
+- F11：doctor 不写台账；Python 字节码缓存是已忽略且已说明的预期副作用。
+- F12：A01 按受控业务日窗口筛 occurrence，窗口外记录不计入任何分子或分母；空窗口为 N/A。
+- F13：采集完整性按 automation 传给 reconcile；截断或缺采集时已过 grace 的缺记录槽位为 unknown，完整采集才判 missed；报告展示页数和截断提示。
+- F14：操作者再次评估有迟到证据的同一窗口时重算；新结果不同时保留 supersedes 与 revision_reason。不会自动扫描、触发重算或重算其他窗口。
+
 ## 验证
 
-合成 fixture 测试覆盖 fired/missed、稳定键重放、分页截断元数据、迟到重算修订保留、零分母、样本不足、正文投影泄漏、报告结构、坏配置/未知指标、manual 隔离和 Asia/Shanghai grace 槽位。
+合成 fixture 测试覆盖 14 项修复：窗口/时间参数安全与失败先校验、trigger 约束和摘要、run 分页及去重、指标定义字段、排除与证据引用、usage 哈希、结构化报告、doctor 台账只读、按窗口筛选、截断采集 unknown 与完整采集 missed、迟到结果修订，以及原有 fired/missed、幂等、零分母、样本不足、manual 隔离和 Asia/Shanghai grace 槽位。
 另以 `tests/fixtures/report-model.json` 运行 `uv run orca-ops report --fixture tests/fixtures/report-model.json --json`，首行标识和 A01 输出正确，fixture 中额外放置的标题/正文哨兵被报告投影丢弃。
+
+完整测试真实输出：
 
 ```text
 uv run pytest
-13 passed
+..........................                                               [100%]
+26 passed in 0.51s
 ```
 
 验收命令 `uv run orca-ops doctor --json` 与 `uv run orca-ops report --json` 均可运行。doctor 实际输出状态 `ok`、CLI 可用、plan_count=2、metric_ids=A01/DQ01、coverage=1/1；运行前后台账 SHA-256 相同（`doctor_ledger_hash_unchanged=True`）。report 只读打开台账，实际 Markdown 首行是 `ops_run_freshness | DQ01 100% (1/1) | last_success=2026-12-18T16:39:13.904652+00:00 | coverage=1/1 | fresh`。
@@ -56,10 +84,11 @@ SQLite 字段与哨兵扫描：observations.payload_json 未发现正文键或�
 
 ## 已知限制
 
-- `automations list` 的 CLI 接口没有分页选项；适配器检查返回的 `truncated`/`hasMore`/`nextCursor` 标记，并在台账中记录截断与已取页数。当前命令只取一页；不能把 CLI 未提供的后续页假装为完整覆盖。
+- `automations list` 的 CLI 接口没有分页选项；此限制仅涉及 automation 列表。run 列表按 cursor 跟页。
 - 计划 occurrence 生成支持本片两种 RRULE 语义（HOURLY/BYMINUTE、DAILY/BYHOUR/BYMINUTE）；其他规则明确拒绝。
 - 真实试点结果是一个采集时点快照；试跑期间修改过的 P2 两分钟 schedule 不属于当前 plan revision，运行作为计划外额外记录。
 - acceptance predicate 目前只登记版本化引用，不执行谓词；不从 precheck stdout/stderr 或输出正文推断验收结果。
+- 迟到事件仅在操作者再次对同一窗口运行 `evaluate` 时触发重算；当已有该窗口结果、出现 `late=true` occurrence 且新结果 ID 不同，写入 `supersedes` 与 `revision_reason`。不会自动发现迟到事件、自动派发重算，也不会重算其他窗口；未提供其 occurrence 的窗口仍需显式运行。
 - 不包含 OrcaWriteGateway、自动派发、自动修复、全量 40 字段、状态迁移台账或附件 A 扩展指标。
 
 ## 未实现指标

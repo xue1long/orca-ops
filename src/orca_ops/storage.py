@@ -28,13 +28,16 @@ def init_db(path: str | Path) -> sqlite3.Connection:
       result_id TEXT PRIMARY KEY, metric_id TEXT NOT NULL, metric_version TEXT NOT NULL,
       window TEXT NOT NULL, n INTEGER, d INTEGER, exclusions_json TEXT NOT NULL,
       status TEXT NOT NULL, as_of TEXT NOT NULL, evidence_refs_json TEXT NOT NULL,
-      revision_reason TEXT, supersedes TEXT
+      revision_reason TEXT, supersedes TEXT, unknown_count INTEGER NOT NULL DEFAULT 0
     );
     """)
     columns = {row[1] for row in db.execute("PRAGMA table_info(expected_occurrences)")}
     for name, definition in (("grace_until", "TEXT"), ("pending", "INTEGER NOT NULL DEFAULT 0"), ("planned", "INTEGER NOT NULL DEFAULT 1")):
         if name not in columns:
             db.execute(f"ALTER TABLE expected_occurrences ADD COLUMN {name} {definition}")
+    metric_columns = {row[1] for row in db.execute("PRAGMA table_info(metric_results)")}
+    if "unknown_count" not in metric_columns:
+        db.execute("ALTER TABLE metric_results ADD COLUMN unknown_count INTEGER NOT NULL DEFAULT 0")
     db.commit()
     return db
 
@@ -44,7 +47,7 @@ def upsert_observations(db: sqlite3.Connection, observations: Iterable[dict[str,
     for item in observations:
         source_id = str(item["source_id"])
         db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET observed_at=excluded.observed_at,payload_json=excluded.payload_json,truncated=excluded.truncated,pages_fetched=excluded.pages_fetched",
-                   (source_id, str(item.get("automationId", item["id"])), item["observed_at"], json.dumps(item, separators=(",", ":")), int(truncated), pages_fetched))
+                   (source_id, str(item.get("automationId", item["id"])), item["observed_at"], json.dumps(item, separators=(",", ":")), int(item.get("collection_truncated", truncated)), int(item.get("pages_fetched", pages_fetched))))
         count += 1
     db.commit()
     return count
@@ -69,8 +72,8 @@ def remove_empty_unplanned_rows(db: sqlite3.Connection) -> int:
 def upsert_metric_results(db: sqlite3.Connection, results: Iterable[dict[str, Any]]) -> int:
     items = list(results)
     for item in items:
-        db.execute("INSERT OR REPLACE INTO metric_results VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (item["result_id"], item["metric_id"], item["metric_version"], item["window"], item.get("n"), item.get("d"), json.dumps(item.get("exclusions", [])), item["status"], item["as_of"], json.dumps(item.get("evidence_refs", [])), item.get("revision_reason"), item.get("supersedes")))
+        db.execute("INSERT OR REPLACE INTO metric_results(result_id,metric_id,metric_version,window,n,d,exclusions_json,status,as_of,evidence_refs_json,revision_reason,supersedes,unknown_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (item["result_id"], item["metric_id"], item["metric_version"], item["window"], item.get("n"), item.get("d"), json.dumps(item.get("exclusions", [])), item["status"], item["as_of"], json.dumps(item.get("evidence_refs", [])), item.get("revision_reason"), item.get("supersedes"), item.get("unknown_count", 0)))
     db.commit()
     return len(items)
 

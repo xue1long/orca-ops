@@ -15,7 +15,14 @@ def render(report_model: dict[str, Any]) -> str:
     for metric in metrics:
         n, d = metric.get("n"), metric.get("d")
         ratio = f"{n}/{d}" if n is not None and d else "N/A"
-        lines.extend([f"### {metric['metric_id']}", f"- Window: {metric.get('window', 'unknown')}", f"- n/d: {ratio}", f"- Status: {metric.get('status', 'unknown')}", f"- as_of: {metric.get('as_of', 'unknown')}", f"- Definition version: {metric.get('metric_version', 'unknown')}", f"- Evidence: {', '.join(metric.get('evidence_refs', [])) or 'none'}", ""])
+        exclusion_count = sum(int(item.get("count", 0)) for item in metric.get("exclusions", []) if isinstance(item, dict))
+        lines.extend([f"### {metric['metric_id']}", f"- Window: {metric.get('window', 'unknown')}", f"- n/d: {ratio}", f"- Unknown: {metric.get('unknown_count', 0)}", f"- Excluded: {metric.get('exclusion_count', exclusion_count)}", f"- Status: {metric.get('status', 'unknown')}", f"- as_of: {metric.get('as_of', 'unknown')}", f"- Definition version: {metric.get('metric_version', 'unknown')}", f"- Evidence: {', '.join(metric.get('evidence_refs', [])) or 'none'}", ""])
+    collection = report_model.get("collection", {})
+    if collection:
+        lines.append(f"Collection: pages_fetched={collection.get('pages_fetched', 0)}, truncated={str(bool(collection.get('truncated'))).lower()}")
+        if collection.get("truncated"):
+            lines.append("WARNING: collection is truncated; metrics may be incomplete.")
+        lines.append("")
     lines.extend(["## Occurrence reconciliation", ""])
     summaries = report_model.get("occurrence_summary", [])
     if not summaries:

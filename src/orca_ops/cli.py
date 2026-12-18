@@ -9,10 +9,11 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .adapters.orca_cli import collect_automations, collect_runs
 from .config import ConfigError, load_metrics, load_plans
-from .ops.evaluator import MetricError, evaluate
+from .ops.evaluator import MetricError, evaluate, window_bounds
 from .ops.reconciler import build_expected_occurrences
 from .ops.report import render
 from .storage import init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
@@ -30,12 +31,32 @@ def _freshness(db: sqlite3.Connection | None) -> dict[str, Any]:
     required = 1
     if db is None:
         return {"n": 0, "d": required, "ratio": "N/A", "last_success": "missing", "coverage": "0/1", "quality": "missing"}
-    count = db.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
-    row = db.execute("SELECT MAX(observed_at), MAX(truncated), MAX(pages_fetched) FROM observations").fetchone()
-    state = "truncated" if row[1] else ("fresh" if count else "missing")
+    observations = rows(db, "observations")
+    count = len(observations)
+    latest = _latest_collections(observations)
+    last_success = max((item["observed_at"] for item in latest.values()), default=None)
+    truncated = any(item["truncated"] for item in latest.values())
+    pages_fetched = sum(item["pages_fetched"] for item in latest.values())
+    state = "truncated" if truncated else ("fresh" if count else "missing")
     return {"n": int(count > 0), "d": required, "ratio": "100%" if count else "N/A",
-            "last_success": row[0] or "missing", "coverage": f"{int(count > 0)}/1", "quality": state,
-            "truncated": bool(row[1]), "pages_fetched": row[2] or 0}
+            "last_success": last_success or "missing", "coverage": f"{int(count > 0)}/1", "quality": state,
+            "truncated": truncated, "pages_fetched": pages_fetched}
+
+
+def _latest_collections(observations: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for item in observations:
+        automation_id = str(item.get("automation_id", "unknown"))
+        stamp = str(item.get("observed_at", ""))
+        state = {"observed_at": stamp, "truncated": bool(item.get("truncated")),
+                 "pages_fetched": int(item.get("pages_fetched") or 0)}
+        prior = latest.get(automation_id)
+        if prior is None or stamp > prior["observed_at"]:
+            latest[automation_id] = state
+        elif stamp == prior["observed_at"]:
+            prior["truncated"] = prior["truncated"] or state["truncated"]
+            prior["pages_fetched"] = max(prior["pages_fetched"], state["pages_fetched"])
+    return latest
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -50,7 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.choices["reconcile"].add_argument("--start", required=True)
     sub.choices["reconcile"].add_argument("--end", required=True)
     sub.choices["evaluate"].add_argument("--metric", default="A01")
-    sub.choices["evaluate"].add_argument("--window", default="configured UTC interval")
+    sub.choices["evaluate"].add_argument("--window", default=None)
     sub.choices["report"].add_argument("--fixture", type=Path, help="read a synthetic report model JSON without writing")
     return parser
 
@@ -89,7 +110,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.automation_id:
                 projected = [item for item in projected if str(item["id"]) in args.automation_id]
             for automation in list(projected):
-                for run in collect_runs(str(automation["id"])):
+                collected_runs = collect_runs(str(automation["id"]))
+                automation["collection_truncated"] = bool(automation.get("collection_truncated") or collected_runs.truncated)
+                automation["pages_fetched"] = max(int(automation.get("pages_fetched", 1)), collected_runs.pages_fetched)
+                for run in collected_runs:
+                    run["collection_truncated"] = bool(automation["collection_truncated"] or run.get("collection_truncated"))
+                    run["pages_fetched"] = automation["pages_fetched"]
                     run["id"] = str(run.get("id", ""))
                     run["automationId"] = automation["id"]
                     scheduled_for = run.get("scheduledFor")
@@ -105,15 +131,30 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"observations_upserted": written}, args.json)
             return 0
         if args.command == "reconcile":
+            start, end = _validate_time(args.start), _validate_time(args.end)
             plans = load_plans(config_dir / "plans.toml")
             db = init_db(args.db)
             observed = []
-            for item in rows(db, "observations"):
+            collection_by_automation: dict[str, tuple[str, bool]] = {}
+            observation_rows = rows(db, "observations")
+            for item in observation_rows:
                 try:
-                    observed.append(json.loads(item["payload_json"]))
+                    payload = json.loads(item["payload_json"])
+                    observed.append(payload)
+                    automation_id = payload.get("automationId", payload.get("id"))
+                    if automation_id is not None:
+                        automation_id = str(automation_id)
+                        observed_at = str(item.get("observed_at", ""))
+                        truncated = bool(item.get("truncated") or payload.get("collection_truncated"))
+                        prior = collection_by_automation.get(automation_id)
+                        if prior is None or observed_at > prior[0]:
+                            collection_by_automation[automation_id] = (observed_at, truncated)
+                        elif observed_at == prior[0] and truncated:
+                            collection_by_automation[automation_id] = (observed_at, True)
                 except json.JSONDecodeError:
                     continue
-            occ = build_expected_occurrences(plans, (args.start, args.end), observed)
+            complete_automation_ids = {automation_id for automation_id, (_, truncated) in collection_by_automation.items() if not truncated}
+            occ = build_expected_occurrences(plans, (start, end), observed, collection_complete=complete_automation_ids)
             remove_empty_unplanned_rows(db)
             written = upsert_occurrences(db, occ)
             db.close()
@@ -125,12 +166,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise MetricError(f"unknown metric_id: {args.metric}")
             if args.metric != "A01":
                 raise MetricError(f"metric is configured but not implemented in this slice: {args.metric}")
+            window = args.window or f"{datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()} Asia/Shanghai"
+            window_bounds(window)
             db = init_db(args.db)
             occurrences = rows(db, "expected_occurrences")
-            metric = evaluate(args.metric, occurrences, definitions[args.metric], window=args.window)
+            metric = evaluate(args.metric, occurrences, definitions[args.metric], window=window)
             previous = [item for item in rows(db, "metric_results")
-                        if item["metric_id"] == args.metric and item["window"] == args.window]
-            if previous and any(item.get("late") for item in occurrences):
+                        if item["metric_id"] == args.metric and item["window"] == window]
+            if previous and metric.get("has_late_evidence"):
                 predecessor = sorted(previous, key=lambda item: item["as_of"])[-1]
                 if predecessor["result_id"] != metric["result_id"]:
                     metric["supersedes"] = predecessor["result_id"]
@@ -155,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
                         metrics.append({"metric_id": row["metric_id"], "metric_version": row["metric_version"],
                                         "window": row["window"], "n": row["n"], "d": row["d"],
                                         "status": row["status"], "as_of": row["as_of"],
+                                        "exclusions": json.loads(row["exclusions_json"]), "unknown_count": row.get("unknown_count", 0),
                                         "evidence_refs": json.loads(row["evidence_refs_json"])})
                     occurrences = rows(db, "expected_occurrences")
                 counts: dict[str, Counter] = defaultdict(Counter)
@@ -167,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
                              for automation_id, counter in counts.items()]
                 extras = [item for item in occurrences if not item.get("planned")]
                 model = {"as_of": datetime.now(timezone.utc).isoformat(), "metrics": metrics, "freshness": _freshness(db),
+                         "collection": _collection_summary(db),
                          "occurrence_summary": summaries, "additional_runs": extras}
                 if db:
                     db.close()
@@ -177,6 +222,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"orca-ops: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def _validate_time(value: str) -> str:
+    if len(value) > 64:
+        raise ValueError("timestamp is not a valid ISO time")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError
+        return parsed.isoformat()
+    except ValueError:
+        raise ValueError("timestamp is not a valid ISO time") from None
+
+
+def _collection_summary(db: sqlite3.Connection | None) -> dict[str, Any]:
+    if db is None:
+        return {"pages_fetched": 0, "truncated": False, "complete": False}
+    observations = rows(db, "observations")
+    latest = _latest_collections(observations)
+    pages = sum(item["pages_fetched"] for item in latest.values())
+    truncated = any(item["truncated"] for item in latest.values())
+    return {"pages_fetched": pages, "truncated": truncated, "complete": bool(observations) and not truncated}
 
 
 if __name__ == "__main__":

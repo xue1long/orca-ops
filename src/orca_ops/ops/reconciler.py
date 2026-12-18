@@ -51,13 +51,14 @@ def _slots(plan: dict[str, Any], start: datetime, end: datetime):
         raise ValueError(f"unsupported plan recurrence: {plan['rrule']}")
 
 
-def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, str], observations: list[dict[str, Any]] | None = None, *, as_of: str | None = None, collection_complete: bool = True) -> list[dict[str, Any]]:
+def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, str], observations: list[dict[str, Any]] | None = None, *, as_of: str | None = None, collection_complete: bool | set[str] = True) -> list[dict[str, Any]]:
     start, end = map(_utc, window)
     now = _utc(as_of) if as_of else datetime.now(timezone.utc)
     runs = list(observations or [])
     result: list[dict[str, Any]] = []
     matched_ids: set[str] = set()
     for plan in plans:
+        plan_collection_complete = (str(plan["automation_id"]) in collection_complete) if isinstance(collection_complete, set) else collection_complete
         grace = timedelta(minutes=int(plan.get("grace_minutes", 0)))
         for scheduled in _slots(plan, start, end):
             due = scheduled
@@ -82,10 +83,10 @@ def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, s
                 occurred = _utc(occurred_value).isoformat() if occurred_value is not None else None
                 evidence = f"orca-run:{run['id']}" if run.get("id") else None
                 pending = False
-            elif not collection_complete:
-                status, occurred, evidence, pending = "unknown", None, None, False
             elif now <= grace_until:
                 status, occurred, evidence, pending = "expected", None, None, True
+            elif not plan_collection_complete:
+                status, occurred, evidence, pending = "unknown", None, None, False
             else:
                 status, occurred, evidence, pending = "missed", None, None, False
             result.append({"occurrence_key": key, "occurrence_id": identity,
