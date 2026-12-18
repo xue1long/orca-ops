@@ -3,3 +3,7 @@
 # 把 LF 改写为 CRLF，使工作区哈希漂移而 blob 不变，破坏可复核性。
 docs/baseline/*.md    -text
 docs/baseline/*.txt   -text
+
+# Windows 批处理必须 CRLF 行尾（cmd.exe 对 LF-only 脚本解析不可靠）
+*.cmd text eol=crlf
+*.bat text eol=crlf
