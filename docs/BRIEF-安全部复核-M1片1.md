@@ -18,6 +18,16 @@
 
 **本轮请聚焦这份实现的**安全与隐私**面**。
 
+## 0.1 被审提交与取用方式
+
+- 被审提交：**`49c7322`**（分支 `orca-ops-dev/m1-automation-a01-readonly`）
+- 取用：请在 `%TEMP%` 下另建**只读**工作区再看，避免污染任何既有目录：
+  `git -C D:\5-Project\orca-ops worktree add --detach %TEMP%\orca-ops-sec-review 49c7322`
+  然后 `cd` 进去 `uv sync` 后再检查。**不要**在 `D:\5-Project\orca-ops` 主目录里操作，
+  **不要** checkout / commit / push / merge，**不要**动 `data/` 以外的任何文件。
+- 若你想跑只读采集（`orca-ops collect`），它会在你那个临时工作区里建 `data/ledger.sqlite`，这是允许的；
+  但**不要**去改 `config/plans.toml` 里的 automation id。
+
 ## 1. 硬性约束
 
 - **只读复核**：不修改被审分支任何文件、不提交、不改配置、不装依赖、不创建 Automation。
