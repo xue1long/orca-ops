@@ -5,6 +5,7 @@ import json
 import hashlib
 import shutil
 import subprocess
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any
 
@@ -61,7 +62,20 @@ def _result_payload(payload: Any) -> Any:
 
 def project_automation(record: dict[str, Any]) -> dict[str, Any]:
     """Drop everything outside the explicit allowlist; never stringify unknown fields."""
-    return {key: record[key] for key in FIELDS_AUTOMATION if key in record}
+    projected = {key: record[key] for key in FIELDS_AUTOMATION if key in record}
+    _bound_external_text(projected, "name", "nameTruncated")
+    return projected
+
+
+def _bound_external_text(target: dict[str, Any], key: str, marker: str) -> None:
+    value = target.get(key)
+    if value is None:
+        return
+    if not isinstance(value, str) or any(unicodedata.category(char) in {"Cc", "Cf"} for char in value):
+        raise RuntimeError("orca response contains invalid external text")
+    if len(value) > 128:
+        target[key] = value[:128]
+        target[marker] = True
 
 
 def _project_nested(record: Any, allowed: tuple[str, ...]) -> dict[str, Any] | None:
@@ -73,6 +87,7 @@ def _project_nested(record: Any, allowed: tuple[str, ...]) -> dict[str, Any] | N
 def project_run(record: dict[str, Any]) -> dict[str, Any]:
     """Project a run using per-object allowlists; body and arbitrary text never pass through."""
     projected = {key: record[key] for key in FIELDS_RUN if key in record}
+    _bound_external_text(projected, "workspaceDisplayName", "workspaceDisplayNameTruncated")
     for key, allowed in (("runContext", FIELDS_RUN_CONTEXT), ("startedBy", FIELDS_STARTED_BY),
                          ("outputSnapshot", FIELDS_OUTPUT_SNAPSHOT), ("precheckResult", FIELDS_PRECHECK),
                          ("error", FIELDS_ERROR), ("usage", FIELDS_USAGE)):

@@ -33,7 +33,8 @@ def init_db(path: str | Path) -> sqlite3.Connection:
       result_id TEXT PRIMARY KEY, metric_id TEXT NOT NULL, metric_version TEXT NOT NULL,
       window TEXT NOT NULL, n INTEGER, d INTEGER, exclusions_json TEXT NOT NULL,
       status TEXT NOT NULL, as_of TEXT NOT NULL, evidence_refs_json TEXT NOT NULL,
-      revision_reason TEXT, supersedes TEXT, unknown_count INTEGER NOT NULL DEFAULT 0
+      revision_reason TEXT, supersedes TEXT, unknown_count INTEGER NOT NULL DEFAULT 0,
+      checks_json TEXT NOT NULL DEFAULT '[]', not_run_count INTEGER NOT NULL DEFAULT 0, blocked_count INTEGER NOT NULL DEFAULT 0
     );
     """)
     columns = {row[1] for row in db.execute("PRAGMA table_info(expected_occurrences)")}
@@ -43,6 +44,9 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     metric_columns = {row[1] for row in db.execute("PRAGMA table_info(metric_results)")}
     if "unknown_count" not in metric_columns:
         db.execute("ALTER TABLE metric_results ADD COLUMN unknown_count INTEGER NOT NULL DEFAULT 0")
+    for name, definition in (("checks_json", "TEXT NOT NULL DEFAULT '[]'"), ("not_run_count", "INTEGER NOT NULL DEFAULT 0"), ("blocked_count", "INTEGER NOT NULL DEFAULT 0")):
+        if name not in metric_columns:
+            db.execute(f"ALTER TABLE metric_results ADD COLUMN {name} {definition}")
     db.commit()
     return db
 
@@ -89,8 +93,8 @@ def remove_empty_unplanned_rows(db: sqlite3.Connection) -> int:
 def upsert_metric_results(db: sqlite3.Connection, results: Iterable[dict[str, Any]]) -> int:
     items = list(results)
     for item in items:
-        db.execute("INSERT OR REPLACE INTO metric_results(result_id,metric_id,metric_version,window,n,d,exclusions_json,status,as_of,evidence_refs_json,revision_reason,supersedes,unknown_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (item["result_id"], item["metric_id"], item["metric_version"], item["window"], item.get("n"), item.get("d"), json.dumps(item.get("exclusions", [])), item["status"], item["as_of"], json.dumps(item.get("evidence_refs", [])), item.get("revision_reason"), item.get("supersedes"), item.get("unknown_count", 0)))
+        db.execute("INSERT OR REPLACE INTO metric_results(result_id,metric_id,metric_version,window,n,d,exclusions_json,status,as_of,evidence_refs_json,revision_reason,supersedes,unknown_count,checks_json,not_run_count,blocked_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (item["result_id"], item["metric_id"], item["metric_version"], item["window"], item.get("n"), item.get("d"), json.dumps(item.get("exclusions", [])), item["status"], item["as_of"], json.dumps(item.get("evidence_refs", [])), item.get("revision_reason"), item.get("supersedes"), item.get("unknown_count", 0), json.dumps(item.get("checks", [])), item.get("not_run_count", 0), item.get("blocked_count", 0)))
     db.commit()
     return len(items)
 
@@ -98,4 +102,7 @@ def upsert_metric_results(db: sqlite3.Connection, results: Iterable[dict[str, An
 def rows(db: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
     if table not in {"observations", "collection_attempts", "expected_occurrences", "metric_results"}:
         raise ValueError("unknown ledger table")
+    existing = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if table not in existing:
+        return []
     return [dict(row) for row in db.execute(f"SELECT * FROM {table}")]

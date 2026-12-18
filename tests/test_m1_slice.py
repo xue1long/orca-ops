@@ -4,13 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from orca_ops.adapters.orca_cli import occurrence_kind_from_trigger, occurrence_status_from_run, project_run
+from orca_ops.adapters.orca_cli import occurrence_kind_from_trigger, occurrence_status_from_run, project_run, project_automation
 from orca_ops.adapters import orca_cli
-from orca_ops.config import ConfigError, load_metrics, load_plans
+from orca_ops.config import ConfigError, load_acceptance, load_metrics, load_plans
 from orca_ops.cli import main
 from orca_ops.ops.evaluator import MetricError, evaluate
 from orca_ops.ops.reconciler import build_expected_occurrences
 from orca_ops.ops.report import render
+from orca_ops.ops.acceptance import evaluate_predicate
 from orca_ops.storage import init_db, rows, upsert_metric_results, upsert_observations, upsert_occurrences
 from orca_ops.storage import append_collection_attempts
 
@@ -614,6 +615,89 @@ def test_f13_cli_passes_truncated_observation_state_into_reconciliation(tmp_path
     db.close()
 
 
+def test_slice2_a02_counts_only_fired_and_requires_start_evidence():
+    rows_ = [
+        {"status": "fired", "scheduled_at": "2026-12-19T01:00:00Z", "startedAt": "2026-12-19T01:01:00Z"},
+        {"status": "fired", "scheduled_at": "2026-12-19T02:00:00Z"},
+        {"status": "skipped_precheck", "scheduled_at": "2026-12-19T03:00:00Z"},
+        {"status": "missed", "scheduled_at": "2026-12-19T04:00:00Z"},
+    ]
+    got = evaluate("A02", rows_, {"version": "1.0"}, window="2026-12-19 UTC")
+    assert (got["n"], got["d"]) == (1, 2)
+
+
+def test_slice2_a04_predicate_stays_metadata_only_and_emits_explicit_missing():
+    pred = load_acceptance(ROOT / "config/acceptance.toml")[0]
+    good = evaluate_predicate(pred, {"status": "completed", "outputSnapshot": {"truncated": False}, "error": None}, ["run:r1"])
+    assert good["verdict"] == "PASS"
+    missing = evaluate_predicate(pred, {"status": "completed", "body": "PRIVATE_BODY"})
+    assert missing["verdict"] == "NOT_RUN"
+    assert missing["checks"][1]["result"] == "NOT_RUN"
+    assert "PRIVATE_BODY" not in json.dumps(missing)
+    scored = evaluate("A04", [
+        {"status": "fired", "scheduled_at": "2026-12-19T01:00:00Z", "verdict": "PASS"},
+        {"status": "fired", "scheduled_at": "2026-12-19T02:00:00Z", "verdict": "NOT_RUN"},
+        {"status": "expected", "scheduled_at": "2026-12-19T03:00:00Z", "pending": 1, "verdict": "PASS"},
+    ], {"version": "1.0"}, window="2026-12-19 UTC")
+    assert (scored["n"], scored["d"], scored["not_run_count"]) == (1, 2, 1)
+    blocked = evaluate_predicate({**pred, "on_missing_field": "BLOCKED"}, {"status": "completed"})
+    assert blocked["verdict"] == "BLOCKED" and blocked["checks"][1]["result"] == "BLOCKED"
+
+
+def test_slice2_invalid_predicate_config_has_no_ledger_side_effect(tmp_path, capsys):
+    config = tmp_path / "config"
+    config.mkdir()
+    config.joinpath("metrics.toml").write_text((ROOT / "config/metrics.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    config.joinpath("acceptance.toml").write_text('[[acceptance]]\nid="p"\nversion=1\napplies_to={automation_id="a1"}\non_missing_field="NOT_RUN"\nchecks=[{id="c",method="eval",field="body",value="x"}]\n', encoding="utf-8")
+    db = tmp_path / "ledger.sqlite"
+    assert main(["--config-dir", str(config), "--db", str(db), "evaluate", "--metric", "A04", "--window", "2026-12-19 UTC"]) != 0
+    output = capsys.readouterr()
+    assert "eval" not in output.out + output.err and "Traceback" not in output.err
+    assert not db.exists()
+
+
+@pytest.mark.parametrize("char", ["\u200b", "\u202e", "\u00ad", "\x01"])
+def test_slice2_text_rejects_unicode_format_and_control_characters(tmp_path, char):
+    path = tmp_path / "metrics.toml"
+    path.write_text('[metrics.X]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="' + char + '"\n', encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_metrics(path)
+
+
+def test_slice2_external_text_is_bounded_and_unknown_fields_are_dropped():
+    automation = project_automation({"id": "a", "name": "n" * 140, "secret": "SENTINEL"})
+    run = project_run({"id": "r", "workspaceDisplayName": "w" * 140, "runContext": {"kind": "x", "secret": "SENTINEL"},
+                       "startedBy": {"sessionId": "s", "secret": "SENTINEL"},
+                       "outputSnapshot": {"truncated": False, "secret": "SENTINEL"},
+                       "precheckResult": {"exitCode": 0, "secret": "SENTINEL"},
+                       "error": {"code": "E", "secret": "SENTINEL"},
+                       "usage": {"totalTokens": 3, "secret": "SENTINEL"}})
+    assert len(automation["name"]) == len(run["workspaceDisplayName"]) == 128
+    assert automation["nameTruncated"] and run["workspaceDisplayNameTruncated"]
+    assert "SENTINEL" not in json.dumps([automation, run])
+    from orca_ops.cli import _project_report_model
+    assert "secret" not in json.dumps(_project_report_model({"metrics": [{"metric_id": "A04", "checks": [{"check_id": "c", "method": "field_eq", "result": "PASS", "evidence_refs": [], "note": "ok", "secret": "SENTINEL"}]}]}))
+
+
+def test_slice2_window_end_is_excluded():
+    got = evaluate("A01", [{"status": "fired", "scheduled_at": "2026-12-20T00:00:00Z", "occurrence_kind": "scheduled"}], window="2026-12-19 UTC")
+    assert got["d"] == 0 and got["status"] == "N/A"
+
+
+def test_slice2_prose_assertion_lint():
+    import ast
+    import re
+    for path in (ROOT / "tests").glob("test_*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        doc_vars = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "read_text":
+                if "docs" in ast.get_source_segment(path.read_text(encoding="utf-8"), node.value):
+                    doc_vars.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert) and any(isinstance(child, ast.Name) and child.id in doc_vars for child in ast.walk(node.test)):
+                literals = [child.value for child in ast.walk(node.test) if isinstance(child, ast.Constant) and isinstance(child.value, str)]
+                assert all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", value) for value in literals)
 def test_f14_late_event_evaluate_revision_persists_reason(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     db = init_db(db_path)

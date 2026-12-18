@@ -4,6 +4,7 @@ from __future__ import annotations
 import tomllib
 import re
 import math
+import unicodedata
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -35,6 +36,8 @@ def load_metrics(path: str | Path) -> dict[str, dict[str, Any]]:
                    "window", "timezone", "missing_rule", "threshold", "owner")
     list_fields = ("source_fields",)
     safe_text = re.compile(r"[^\x20-\x7e\u00a0-\U0010ffff]")
+    def unsafe_text(value: str) -> bool:
+        return bool(safe_text.search(value)) or any(unicodedata.category(char) in {"Cc", "Cf"} for char in value)
     for metric_id, definition in metrics.items():
         if not isinstance(definition, dict) or not all(key in definition for key in required):
             raise ConfigError(f"{path.name}: incomplete definition for {metric_id}")
@@ -44,14 +47,14 @@ def load_metrics(path: str | Path) -> dict[str, dict[str, Any]]:
             if field not in definition:
                 continue
             value = definition[field]
-            if not isinstance(value, str) or not value or len(value) > 2048 or safe_text.search(value):
+            if not isinstance(value, str) or not value or len(value) > 2048 or unsafe_text(value):
                 raise ConfigError(f"{path.name}: {field} must be printable text of 1 to 2048 characters")
         for field in list_fields:
             if field not in definition:
                 continue
             values = definition[field]
             if (not isinstance(values, list) or not values or len(values) > 128 or
-                    any(not isinstance(value, str) or not value or len(value) > 256 or safe_text.search(value) for value in values)):
+                    any(not isinstance(value, str) or not value or len(value) > 256 or unsafe_text(value) for value in values)):
                 raise ConfigError(f"{path.name}: {field} must be a list of printable identifiers")
         if "minimum_sample" in definition:
             value = definition["minimum_sample"]
@@ -59,6 +62,50 @@ def load_metrics(path: str | Path) -> dict[str, dict[str, Any]]:
                     not math.isfinite(value) or value < 1):
                 raise ConfigError(f"{path.name}: minimum_sample must be a finite number greater than or equal to 1")
     return metrics
+
+
+def load_acceptance(path: str | Path) -> list[dict[str, Any]]:
+    raw = load_toml(path)
+    if set(raw) - {"version", "acceptance"} or not isinstance(raw.get("acceptance"), list):
+        raise ConfigError(f"{Path(path).name}: expected version and [[acceptance]] entries")
+    if "version" in raw and (not isinstance(raw["version"], str) or not re.fullmatch(r"[0-9]+\.[0-9]+", raw["version"])):
+        raise ConfigError(f"{Path(path).name}: invalid version")
+    methods = {"field_eq", "field_falsy", "field_truthy", "field_in"}
+    fields = {"status", "trigger", "error", "precheckResult.exitCode", "precheckResult.timedOut",
+              "precheckResult.durationMs", "outputSnapshot.truncated", "outputSnapshot.format",
+              "usage.status", "usage.provider", "usage.model", "usage.inputTokens", "usage.outputTokens",
+              "usage.cacheReadTokens", "usage.cacheWriteTokens", "usage.reasoningOutputTokens",
+              "usage.totalTokens", "usage.estimatedCostUsd", "usage.estimatedCostSource", "usage.unavailableReason"}
+    for item in raw["acceptance"]:
+        if not isinstance(item, dict) or set(item) != {"id", "version", "applies_to", "checks", "on_missing_field"}:
+            raise ConfigError(f"{Path(path).name}: invalid acceptance definition")
+        if (not isinstance(item["id"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", item["id"])
+                or isinstance(item["version"], bool) or not isinstance(item["version"], int) or item["version"] < 1
+                or not isinstance(item["applies_to"], dict) or set(item["applies_to"]) != {"automation_id"}
+                or not isinstance(item["applies_to"]["automation_id"], str)
+                or item["on_missing_field"] not in {"NOT_RUN", "BLOCKED"} or not isinstance(item["checks"], list) or not item["checks"]):
+            raise ConfigError(f"{Path(path).name}: invalid acceptance definition")
+        seen = set()
+        for check in item["checks"]:
+            if not isinstance(check, dict) or set(check) - {"id", "method", "field", "value", "values"}:
+                raise ConfigError(f"{Path(path).name}: invalid acceptance check")
+            method, field = check.get("method"), check.get("field")
+            if (not isinstance(check.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", check["id"])
+                    or check["id"] in seen or method not in methods or field not in fields):
+                raise ConfigError(f"{Path(path).name}: invalid acceptance check")
+            seen.add(check["id"])
+            if method == "field_eq" and ("value" not in check or "values" in check):
+                raise ConfigError(f"{Path(path).name}: invalid acceptance check")
+            if method == "field_in" and (not isinstance(check.get("values"), list) or not check["values"] or "value" in check):
+                raise ConfigError(f"{Path(path).name}: invalid acceptance check")
+            if method in {"field_falsy", "field_truthy"} and ("value" in check or "values" in check):
+                raise ConfigError(f"{Path(path).name}: invalid acceptance check")
+            for key in ("value", "values"):
+                candidate = check.get(key)
+                candidates = candidate if isinstance(candidate, list) else [candidate]
+                if any(isinstance(value, str) and (len(value) > 128 or any(unicodedata.category(char) in {"Cc", "Cf"} for char in value)) for value in candidates):
+                    raise ConfigError(f"{Path(path).name}: unsafe acceptance value")
+    return raw["acceptance"]
 
 
 def load_plans(path: str | Path) -> list[dict[str, Any]]:

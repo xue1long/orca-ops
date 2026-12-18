@@ -17,6 +17,10 @@ def render(report_model: dict[str, Any]) -> str:
         ratio = f"{n}/{d}" if n is not None and d else "N/A"
         exclusion_count = sum(int(item.get("count", 0)) for item in metric.get("exclusions", []) if isinstance(item, dict))
         lines.extend([f"### {metric['metric_id']}", f"- Window: {metric.get('window', 'unknown')}", f"- n/d: {ratio}", f"- Unknown: {metric.get('unknown_count', 0)}", f"- Excluded: {metric.get('exclusion_count', exclusion_count)}", f"- Status: {metric.get('status', 'unknown')}", f"- as_of: {metric.get('as_of', 'unknown')}", f"- Definition version: {metric.get('metric_version', 'unknown')}", f"- Evidence: {', '.join(metric.get('evidence_refs', [])) or 'none'}", ""])
+        if metric.get("checks"):
+            lines.append(f"- Verification checks: {len(metric['checks'])} (NOT_RUN={metric.get('not_run_count', 0)}, BLOCKED={metric.get('blocked_count', 0)})")
+            for check in metric["checks"]:
+                lines.append(f"  - {check.get('check_id', 'unknown')}: {check.get('result', 'unknown')} ({check.get('method', 'unknown')})")
     collection = report_model.get("collection", {})
     if collection:
         lines.append(f"Collection: pages_fetched={collection.get('pages_fetched', 0)}, truncated={str(bool(collection.get('truncated'))).lower()}")
