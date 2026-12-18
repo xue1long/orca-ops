@@ -64,8 +64,13 @@ uv run pytest
 
 ## 4. 回传方式（硬要求）
 
-用 `orca orchestration reply --id <你的消息 id>` 回传，**不要**只在终端或聊天里说。
-输出格式见 `docs/BRIEF-独立复核-M1片1.md` 第 3 节（A/B/C/D/E 五段，每条标 CONFIRMED / UNVERIFIED / UNKNOWN）。
+**回传方式（硬要求）**
+
+你是 **supervised worker**：你的**最终消息本身就是报告**，Orca 会自动把它作为 worker report 送达研发秘书办。
+**不要**使用 `orca orchestration reply` —— 那是 Bot 角色（安全部/架构部）的机制，
+supervised worker 的 inbox 里没有那条消息，worker 也没有对应的消息 id，用了会卡住等一个永远不来的 id。
+直接把你结论写进最终消息即可。
+输出格式见 `D:\5-Project\orca-ops\docs\BRIEF-独立复核-M1片1.md` 第 3 节（A/B/C/D/E 五段，每条标 CONFIRMED / UNVERIFIED / UNKNOWN）。
 
 若你中途卡住或某项无法判定：**不要跳过**，把该项写进 D 段「遗留 UNKNOWN」，
 并说明卡在哪一步、需要什么才能判定。

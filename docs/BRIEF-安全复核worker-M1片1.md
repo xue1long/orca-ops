@@ -90,8 +90,12 @@ uv sync
 
 ## 3. 回传方式（硬要求）
 
-用 `orca orchestration reply --id <你的消息 id>` 回传。**这是 supervised worker，Orca 会自动把你的
-最终结论作为 worker report 送达**，所以直接在你的最终消息里给结论即可，不要等邮件。
+**回传方式（硬要求）**
+
+你是 **supervised worker**：你的**最终消息本身就是报告**，Orca 会自动把它作为 worker report 送达研发秘书办。
+**不要**使用 `orca orchestration reply` —— 那是 Bot 角色（安全部/架构部）的机制，
+supervised worker 的 inbox 里没有那条消息，worker 也没有对应的消息 id，用了会卡住等一个永远不来的 id。
+直接把你结论写进最终消息即可。
 
 输出四段：**A. 必须修正** / **B. 应当补充** / **C. 无异议项确认** / **D. 遗留 UNKNOWN**，
 每条标 `CONFIRMED`（你实际取证）/ `UNVERIFIED` / `UNKNOWN`。
