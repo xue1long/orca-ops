@@ -95,6 +95,16 @@ uv sync
 
 你是 supervised worker：**最终消息就是报告**，Orca 自动送达。不要用 `orca orchestration reply`。
 
+**重要：报告必须同时写进文件。** Orca 对 worker 的 transcript 与 `lastAssistantMessage` 都有长度截断
+（实测 200 字符与若干千字符处被 `… (truncated)` 截掉），只发在最终消息里会**丢内容**——
+上一轮复审的四段报告就是这样丢了 B/C/D 三段。
+请把**完整报告**写到 `docs/reviews/<你的分支或主题>.md`（在你的临时工作区里写，不要提交），
+最终消息里只放四段摘要 + 该文件路径。
+
+### 复验时若发现报告会被截断的迹象
+
+若你看到自己某条结论只写了一半，照上条写进文件即可，不要试图在消息里补全。
+
 四段：**A. 必须修正** / **B. 应当补充** / **C. 无异议项确认** / **D. 遗留 UNKNOWN**，
 每条标 `CONFIRMED`（你实际取证）/ `UNVERIFIED` / `UNKNOWN`。
 附 `uv run pytest` 的真实输出。
