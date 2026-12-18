@@ -26,11 +26,36 @@ def load_metrics(path: str | Path) -> dict[str, dict[str, Any]]:
     metrics = raw.get("metrics")
     if not isinstance(metrics, dict) or not metrics:
         raise ConfigError(f"{path.name}: expected non-empty [metrics.*] definitions")
+    required = ("formula", "version", "window", "missing_rule")
+    supported = {"formula", "version", "definition", "source_fields", "evidence_index",
+                 "inclusion_rule", "window", "timezone", "missing_rule", "minimum_sample",
+                 "threshold", "owner"}
+    text_fields = ("formula", "version", "definition", "evidence_index", "inclusion_rule",
+                   "window", "timezone", "missing_rule", "threshold", "owner")
+    list_fields = ("source_fields",)
+    safe_text = re.compile(r"[^\x20-\x7e\u00a0-\U0010ffff]")
     for metric_id, definition in metrics.items():
-        if not isinstance(definition, dict) or not all(
-            key in definition for key in ("formula", "version", "window", "missing_rule")
-        ):
+        if not isinstance(definition, dict) or not all(key in definition for key in required):
             raise ConfigError(f"{path.name}: incomplete definition for {metric_id}")
+        if set(definition) - supported:
+            raise ConfigError(f"{path.name}: metric definition contains unsupported fields")
+        for field in text_fields:
+            if field not in definition:
+                continue
+            value = definition[field]
+            if not isinstance(value, str) or not value or len(value) > 2048 or safe_text.search(value):
+                raise ConfigError(f"{path.name}: {field} must be printable text of 1 to 2048 characters")
+        for field in list_fields:
+            if field not in definition:
+                continue
+            values = definition[field]
+            if (not isinstance(values, list) or not values or len(values) > 128 or
+                    any(not isinstance(value, str) or not value or len(value) > 256 or safe_text.search(value) for value in values)):
+                raise ConfigError(f"{path.name}: {field} must be a list of printable identifiers")
+        if "minimum_sample" in definition:
+            value = definition["minimum_sample"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 1:
+                raise ConfigError(f"{path.name}: minimum_sample must be a number greater than or equal to 1")
     return metrics
 
 

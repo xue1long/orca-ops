@@ -47,7 +47,7 @@ report `--json` 的 `model` 是 Markdown 的超集，只多纯结构字段（fre
 
 对账遇到无法解析的 observation payload 时继续处理其他观测，但将该行按数据库中的 automation ID 和时间作为截断/未知完整性证据，避免把损坏记录造成的缺 run 误判为 missed。损坏行条数及 automation ID 列表以 `observation_parse_failures` / `parse_failure_automation_ids` 结构化呈现在 `doctor --json` 与报告中；报告 Markdown 显示失败条数与 ID。
 
-采集器只将明确的空 list 视为零条记录；响应缺少 `runs` / `automations` 字段、字段不是 list、记录不是对象或命令退出失败都会报错。runs 子采集失败会把对应 automation 的采集标为截断并记录 `collection_failed`，该观测可保留用于诊断，但不能作为完整性证据；失败计数与 automation ID 在采集结果、`doctor --json` 和报告 JSON model 中可见。完整空采集与采集失败因此有不同状态。
+采集器只将明确的空 list 视为零条记录；响应缺少 `runs` / `automations` 字段、字段不是 list、记录不是对象或命令退出失败都会报错。列表层或 runs 子采集失败会为受影响的 automation 写入 `collection_failed=true`、`collection_truncated=true` 的失败观测，该观测可供诊断但不能作为完整性证据；失败计数与 automation ID 在 collect 输出、`doctor --json` 和报告 JSON/Markdown 中可见。配置校验失败发生在工作开始前，必须零副作用且不创建台账；采集失败代表已尝试工作，允许创建台账留下失败证据。列表层失败后可继续 reconcile：失败观测本身不会把槽位判为 missed；此前完整采集仍是其观测时间覆盖范围内的有效证据，失败状态同时保持可见。该边界与续接行为见 ADR 0008。
 
 ## 本轮逐项修复
 
@@ -103,6 +103,8 @@ SQLite 字段与哨兵扫描：observations.payload_json 未发现正文键或�
 
 ## 配置校验与保守缺省
 
-reconcile 在创建或打开可写台账前加载并语义校验计划。校验清单：可选根 `version` 必须是数字点分版本；根只接受 `version` 与 `plan`。`automation_id` 与 `acceptance_predicate_ref` 必须是 1–128 字符受限标识；`schedule_revision` 必须是正整数或 1–128 字符受限标识；`grace_minutes` 必须是 0–10080 的整数；`timezone` 必须是已安装的 IANA 时区；`rrule` 必须是至多 128 字符、无重复键的支持形式：HOURLY 可含 BYMINUTE（0–59），DAILY 必须含 BYHOUR（0–23）并可含 BYMINUTE（0–59），不接受额外组成部分。可选 `workspace_mode` 目前只接受 `existing`；可选 `precheck` 是至多 128 字符的相对命令标识。错误统一指出文件名、字段与约束，不回显配置值或绝对路径；任何未预期异常也由 CLI 转为单行错误。
+`plans.toml` 在创建或打开可写台账前加载并语义校验。根字段仅为可选 `version` 和 `plan`；每项必填字段为 `automation_id`、`schedule_revision`、`timezone`、`rrule`、`grace_minutes`、`acceptance_predicate_ref`，可选字段为 `workspace_mode`、`precheck`。`version` 为数字点分版本；两个标识字段为 1–128 字符受限标识；`schedule_revision` 为正整数或 1–128 字符受限标识；`grace_minutes` 为 0–10080 整数；`timezone` 为已安装 IANA 时区；`rrule` 为至多 128 字符且无重复键的支持形式（HOURLY 可含 BYMINUTE 0–59；DAILY 必含 BYHOUR 0–23、可含 BYMINUTE 0–59）；`workspace_mode` 仅可为 `existing`；`precheck` 为至多 128 字符的相对命令标识。
+
+`metrics.toml` 的每个 `[metrics.<id>]` 必须包含 `formula`、`version`、`window`、`missing_rule`，允许的完整字段清单为：`formula`、`version`、`definition`、`source_fields`、`evidence_index`、`inclusion_rule`、`window`、`timezone`、`missing_rule`、`minimum_sample`、`threshold`、`owner`。上述文本字段（formula/version/definition/evidence_index/inclusion_rule/window/timezone/missing_rule/threshold/owner）必须是 1–2048 字符的可打印文本且不含控制字符；`source_fields` 必须是 1–128 个元素的数组，每项为 1–256 字符可打印文本；`minimum_sample` 若提供必须是大于等于 1 的数值，布尔值不算数值。未知字段拒绝。所有校验错误只给出文件名、字段和约束，不回显值。配置校验在任何可写数据库打开前执行；配置错误不创建台账。
 
 槽位没有到期后逐槽采集观测时，缺省状态为 `unknown`。完整采集足以证明其观测时刻不存在该运行；截断采集永远不能证明缺失。旧的 automation 级完整性开关已删除。

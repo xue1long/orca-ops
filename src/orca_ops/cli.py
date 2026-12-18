@@ -139,7 +139,23 @@ def main(argv: list[str] | None = None) -> int:
                    "required_sources": 1, "coverage": coverage, "plan_count": len(plans), "metric_ids": sorted(metrics)}, args.json)
             return 0
         if args.command == "collect":
-            projected = collect_automations()
+            plans = load_plans(config_dir / "plans.toml")
+            try:
+                projected = collect_automations()
+            except RuntimeError:
+                selected = [plan for plan in plans if not args.automation_id or plan["automation_id"] in args.automation_id]
+                failed_at = datetime.now(timezone.utc).isoformat()
+                projected = [{"id": plan["automation_id"], "automationId": plan["automation_id"],
+                    "source_id": f"collection-failure:{plan['automation_id']}:{failed_at}",
+                    "observed_at": failed_at, "collection_failed": True, "collection_truncated": True}
+                    for plan in selected]
+                db = init_db(args.db)
+                written = upsert_observations(db, projected, truncated=True)
+                db.close()
+                _emit({"observations_upserted": written, "collection_failures": len(projected),
+                       "collection_failure_automation_ids": sorted(item["id"] for item in projected),
+                       "status": "partial"}, args.json)
+                return 2
             if args.automation_id:
                 projected = [item for item in projected if str(item["id"]) in args.automation_id]
             for automation in list(projected):

@@ -264,19 +264,19 @@ def test_h2_bad_plan_config_fails_before_ledger_and_sanitizes_output(tmp_path, c
     assert not db.exists()
 
 
-@pytest.mark.parametrize(("field", "bad_value"), [
-    ("grace_minutes", '"PRIVATE_GRACE_TYPE"'), ("grace_minutes", '"nope"'), ("grace_minutes", "-1"),
-    ("grace_minutes", "10081"), ("schedule_revision", '"PRIVATE REVISION"'),
-    ("schedule_revision", "0"), ("schedule_revision", "true"),
-    ("automation_id", '"PRIVATE AUTOMATION"'),
-    ("automation_id", "false"),
-    ("acceptance_predicate_ref", '"PRIVATE PREDICATE"'),
-    ("timezone", '"PRIVATE_TIMEZONE"'), ("rrule", '"FREQ=HOURLY;BYMINUTE=999"'),
-    ("rrule", '"FREQ=HOURLY;BYMINUTE=0;BYMINUTE=1"'),
-    ("rrule", '"FREQ=DAILY;BYHOUR=24"'), ("rrule", '"FREQ=HOURLY;BYSECOND=1"'),
-    ("workspace_mode", '"PRIVATE_MODE"'), ("precheck", '"../PRIVATE_COMMAND"'),
+@pytest.mark.parametrize(("field", "bad_value", "sentinel"), [
+    ("grace_minutes", '"PRIVATE_GRACE_TYPE"', "PRIVATE_GRACE_TYPE"), ("grace_minutes", '"nope"', "nope"), ("grace_minutes", "-1", "-1"),
+    ("grace_minutes", "10081", "10081"), ("schedule_revision", '"PRIVATE REVISION"', "PRIVATE REVISION"),
+    ("schedule_revision", "0", "0"), ("schedule_revision", "true", "true"),
+    ("automation_id", '"PRIVATE AUTOMATION"', "PRIVATE AUTOMATION"),
+    ("automation_id", "false", "false"),
+    ("acceptance_predicate_ref", '"PRIVATE PREDICATE"', "PRIVATE PREDICATE"),
+    ("timezone", '"PRIVATE_TIMEZONE"', "PRIVATE_TIMEZONE"), ("rrule", '"FREQ=HOURLY;BYMINUTE=999"', "FREQ=HOURLY;BYMINUTE=999"),
+    ("rrule", '"FREQ=HOURLY;BYMINUTE=0;BYMINUTE=1"', "FREQ=HOURLY;BYMINUTE=0;BYMINUTE=1"),
+    ("rrule", '"FREQ=DAILY;BYHOUR=24"', "FREQ=DAILY;BYHOUR=24"), ("rrule", '"FREQ=HOURLY;BYSECOND=1"', "FREQ=HOURLY;BYSECOND=1"),
+    ("workspace_mode", '"PRIVATE_MODE"', "PRIVATE_MODE"), ("precheck", '"../PRIVATE_COMMAND"', "../PRIVATE_COMMAND"),
 ])
-def test_h2_every_plan_field_is_validated_before_ledger(tmp_path, capsys, field, bad_value):
+def test_h2_every_plan_field_is_validated_before_ledger(tmp_path, capsys, field, bad_value, sentinel):
     values = {"automation_id": '"a1"', "schedule_revision": "1", "timezone": '"UTC"',
               "rrule": '"FREQ=HOURLY;BYMINUTE=0"', "grace_minutes": "5",
               "acceptance_predicate_ref": '"test"'}
@@ -286,9 +286,108 @@ def test_h2_every_plan_field_is_validated_before_ledger(tmp_path, capsys, field,
     config_dir.joinpath("plans.toml").write_text("[[plan]]\n" + "\n".join(f"{k} = {v}" for k, v in values.items()), encoding="utf-8")
     db = tmp_path / "ledger.sqlite"
     code = main(["--config-dir", str(config_dir), "--db", str(db), "reconcile", "--start", "2026-12-19T09:00:00Z", "--end", "2026-12-19T10:00:00Z"])
-    output = capsys.readouterr().out + capsys.readouterr().err
-    assert code != 0 and "Traceback" not in output
-    assert "PRIVATE" not in output and "nope" not in output and "999" not in output and "-1" not in output
+    captured = capsys.readouterr()
+    assert code != 0 and "Traceback" not in captured.out + captured.err
+    assert sentinel not in captured.out and sentinel not in captured.err
+    assert not db.exists()
+
+
+def test_h2_stderr_echo_guard_rejects_a_mutated_echoing_error():
+    injected = "PRIVATE_INJECTED_VALUE"
+    captured = type("Captured", (), {"out": "", "err": f"invalid value {injected}"})()
+    # A mutated error that echoes an injected value must be caught by this exact assertion.
+    with pytest.raises(AssertionError):
+        assert injected not in captured.out and injected not in captured.err
+
+
+@pytest.mark.parametrize(("field", "bad_value", "sentinel"), [
+    ("formula", '"' + "x" * 2050 + '"', "x" * 32),
+    ("version", '"BAD\\u000aVERSION"', "BAD"),
+    ("definition", "42", "42"), ("source_fields", '"not-a-list"', "not-a-list"),
+    ("evidence_index", '"' + "E" * 2050 + '"', "E" * 32),
+    ("inclusion_rule", '"bad\\u0001text"', "bad"),
+    ("window", '"bad\\u0000text"', "bad"),
+    ("timezone", '"' + "T" * 2050 + '"', "T" * 32),
+    ("threshold", "42", "42"), ("owner", '"OWNER\\u0001BAD"', "OWNER"),
+])
+def test_j3_metrics_free_text_validation_precedes_ledger(tmp_path, capsys, field, bad_value, sentinel):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("metrics.toml").write_text(
+        '[metrics.A01]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="unknown"\n' +
+        f"{field}={bad_value}\n", encoding="utf-8")
+    db = tmp_path / "ledger.sqlite"
+    assert main(["--config-dir", str(config_dir), "--db", str(db), "evaluate", "--window", "2026-12-19 UTC"]) != 0
+    captured = capsys.readouterr()
+    assert sentinel not in captured.out and sentinel not in captured.err
+    assert "Traceback" not in captured.out + captured.err
+    assert not db.exists()
+
+
+@pytest.mark.parametrize("field", ["threshold", "owner", "definition", "source_fields", "evidence_index", "inclusion_rule", "window", "timezone"])
+@pytest.mark.parametrize("kind", ["overlong", "control", "type"])
+def test_j3_each_reportable_metric_field_rejects_unsafe_shape(tmp_path, capsys, field, kind):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    if field == "source_fields":
+        invalid = {"overlong": '["' + "x" * 300 + '"]', "control": '["bad\\u0001text"]', "type": '"not-list"'}[kind]
+        sentinel = {"overlong": "x" * 32, "control": "bad", "type": "not-list"}[kind]
+    else:
+        invalid = {"overlong": '"' + "x" * 2050 + '"', "control": '"bad\\u0001text"', "type": "42"}[kind]
+        sentinel = {"overlong": "x" * 32, "control": "bad", "type": "42"}[kind]
+    config_dir.joinpath("metrics.toml").write_text(
+        '[metrics.A01]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="unknown"\n' +
+        f"{field}={invalid}\n", encoding="utf-8")
+    db = tmp_path / "ledger.sqlite"
+    assert main(["--config-dir", str(config_dir), "--db", str(db), "evaluate", "--window", "2026-12-19 UTC"]) != 0
+    captured = capsys.readouterr()
+    assert sentinel not in captured.out and sentinel not in captured.err
+    assert "Traceback" not in captured.out + captured.err
+    assert not db.exists()
+
+
+def test_j2_j4_list_failure_is_recorded_and_old_evidence_remains_valid(tmp_path, capsys, monkeypatch):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("plans.toml").write_text(
+        '[[plan]]\nautomation_id="a1"\nschedule_revision=1\ntimezone="UTC"\nrrule="FREQ=HOURLY;BYMINUTE=0"\n' +
+        'grace_minutes=5\nacceptance_predicate_ref="test"\n[[plan]]\nautomation_id="a2"\n' +
+        'schedule_revision=1\ntimezone="UTC"\nrrule="FREQ=HOURLY;BYMINUTE=0"\ngrace_minutes=5\nacceptance_predicate_ref="test"\n',
+        encoding="utf-8")
+    config_dir.joinpath("metrics.toml").write_text('[metrics.A01]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="unknown"\n', encoding="utf-8")
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    upsert_observations(db, [{"id": "a1", "automationId": "a1", "source_id": "old-a1", "observed_at": "2020-01-01T09:06:00Z"}], truncated=False)
+    db.close()
+    monkeypatch.setattr("orca_ops.cli.collect_automations", lambda: (_ for _ in ()).throw(RuntimeError("failed")))
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "collect", "--json"]) == 2
+    collect = json.loads(capsys.readouterr().out)
+    assert collect["collection_failures"] == 2 and collect["collection_failure_automation_ids"] == ["a1", "a2"]
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "reconcile", "--start", "2020-01-01T09:00:00Z", "--end", "2020-01-01T10:00:00Z", "--json"]) == 0
+    capsys.readouterr()
+    db = init_db(db_path)
+    by_id = {item["automation_id"]: item["status"] for item in rows(db, "expected_occurrences")}
+    assert by_id == {"a1": "missed", "a2": "unknown"}
+    failures = [json.loads(item["payload_json"]) for item in rows(db, "observations") if json.loads(item["payload_json"]).get("collection_failed")]
+    assert len(failures) == 2
+    db.close()
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "doctor", "--json"]) == 0
+    doctor = json.loads(capsys.readouterr().out)
+    assert doctor["coverage"]["collection_failures"] == 2
+    assert doctor["coverage"]["collection_failure_automation_ids"] == ["a1", "a2"]
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "report", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["model"]["collection"]["collection_failures"] == 2
+    assert "Collection failures: 2" in report["markdown"]
+
+
+def test_j2_invalid_config_does_not_create_ledger(tmp_path, monkeypatch):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("plans.toml").write_text("invalid = true\n", encoding="utf-8")
+    db = tmp_path / "ledger.sqlite"
+    monkeypatch.setattr("orca_ops.cli.collect_automations", lambda: (_ for _ in ()).throw(RuntimeError("unused")))
+    assert main(["--config-dir", str(config_dir), "--db", str(db), "collect"]) != 0
     assert not db.exists()
 
 
