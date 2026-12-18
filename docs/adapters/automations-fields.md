@@ -47,3 +47,32 @@
 
 `outputSnapshot.truncated`、`precheckResult`、`error`、`status`、`trigger` —— 缺任何一个，
 就会把「没采到」误判成「没发生」，直接违反基线 §1.2 第 2 条与 §3.3 第 4 条。
+
+---
+
+## 4. precheck 机制的两个实测陷阱（2026-12-19 试点实测）
+
+### 4.1 `precheckResult` 有两种形态，不是只有一种
+
+| 形态 | `exitCode` | `timedOut` | 对应运行 `status` | 计入 A01 分子？ |
+|---|---|---|---|---|
+| 预检通过 | 0 | false | `completed` | ✅ 计 |
+| 预检拦截 | 非 0（如本试点用 3） | false | `skipped_precheck` | ❌ **不计** |
+| 预检超时 | — | true | `skipped_precheck` | ❌ **不计** |
+
+`skipped_precheck` **不是采集缺口**：它有完整运行记录，只是本应发生而未发生。
+它也**不等于 `missed`**（missed 是连运行记录都没有）。两者在
+附件 A.4 的 Expected Occurrence 状态枚举里是分开的，采集与对账不可混用。
+
+`precheckResult.stdout` / `stderr` 是**命令输出正文**，属正文级，排除；
+只保留 `exitCode` / `timedOut` / `durationMs`。
+
+### 4.2 Windows `.cmd` 预检脚本必须是纯 ASCII + CRLF
+
+实测踩坑：precheck 脚本最初含中文 `REM` 注释，本机 cmd.exe 按控制台代码页（GBK）解析多字节字符，
+`REM` 行被破坏，句子里的 `Expected` 被当成命令执行，报出
+`'Expected' 不是内部或外部命令` 与 `文件名、目录名或卷标语法不正确`。
+
+- 脚本逻辑本身正确（退出码仍正确传递），但**噪声会落进 `precheckResult.stderr`**。
+- 处置：脚本纯 ASCII 化 + CRLF 行尾；`.gitattributes` 加 `*.cmd text eol=crlf`。
+- 推论：任何依赖 `precheckResult.stderr` 的判断都不可靠 —— 这也是「stdout/stderr 必须排除」的又一条理由。
