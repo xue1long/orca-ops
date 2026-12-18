@@ -7,6 +7,7 @@
 - 报告 fixture、JSON model 与 Markdown 渲染只接收结构化 allowlist；check 的 note 不回显被检查值。
 - 配置文本拒绝 Unicode Cf/Cc，允许中文。automation name 与 workspaceDisplayName 长度最多 128；超长截断并置 `nameTruncated` / `workspaceDisplayNameTruncated`。控制符与格式符输入拒绝。它们不参与指标字段与公式。
 - 时间窗口使用左闭右开。采集尝试每次追加，run 观测按 source ID 幂等。历史会持续增长；未获用户批准前不自动删除或压缩。
+- CLI 评估时，occurrence 归一化字段占顶层命名空间，关联观测完整收在 `run` 子对象中；同名字段冲突时 occurrence 字段优先且不被 run 原始字段覆盖。A02 从 `run` 中读取启动时间，A04 谓词也只读取该子对象。
 
 ## 守卫自证清单
 
@@ -27,7 +28,9 @@
 | usage allowlist | 在 usage 注入 unknown 子键 | 子对象投影不含该键 | 同一变异矩阵测试检查序列化无 sentinel |
 | report fixture allowlist | 在 check fixture 注入额外敏感子键 | fixture model 丢弃该键 | pytest 断言敏感 sentinel 缺席 |
 | 谓词字段封闭性 | 给输入添加正文哨兵而不声明该字段 | 产生 NOT_RUN，不读正文 | pytest 检查结果结构和哨兵缺席 |
-| 散文断言 lint | AST 扫描测试源码，识别 Markdown 文本变量的 assert 常量 | 仅允许字段/标识符常量 | `test_slice2_prose_assertion_lint` 常规执行 |
+| 散文断言 lint | AST 扫描测试函数及同文件 helper 的调用链，识别 Markdown 路径、文件读取调用（`read_text`、`open`、`read`）与其中 assert | 含空白或非 ASCII 的字符串断言违规；标识符形态常量允许 | lint 用例在内存中注入三种绕过样例（`Path.open().read()`、列表包裹 `read_text()`、不同形参名的 helper 传递），断言拦截；另注入合法标识符断言确认不误伤 |
+
+机器可读文档守卫不得对散文内容作断言。lint 通过 AST 建立同文件函数调用关系；若测试入口可达的调用链含 Markdown 路径引用和读取调用，则检查该链中各函数的 `assert` 字符串常量，包含空白或非 ASCII 即拒绝。自证样例直接传给检测函数，不依赖人工修改源码。
 
 ## A02/A04 纳排及状态
 
@@ -38,9 +41,13 @@
 
 两指标的窗口都按业务日时区映射为 UTC 左闭右开区间。最小样本不足显示 INSUFFICIENT_BASELINE；采集未知不折叠成失败或零值。
 
+## CLI 口径回归用例
+
+口径类断言覆盖用户实际运行的路径：测试建立真实 SQLite 台账，调用 `main([... "evaluate", "--metric", ...])`，再检查 CLI JSON 的 `n`、`d` 与 `status`。A01、A02、A04 各有独立用例；A02 用 completed run 关联 fired occurrence 验证两个状态命名空间不会冲突，A04 验证到期项的 PASS 谓词计入分子。库函数测试保留用于定位公式逻辑，但不替代 CLI 路径回归。
+
 ## 验证
 
-本说明的机器可执行守卫在 `tests/test_m1_slice.py`。完成时的 pytest 实际输出与正文哨兵扫描结果记录在 `docs/reviews/slice2.md`。
+本说明的机器可执行守卫在 `tests/test_m1_slice.py`。本轮完成时的 pytest 实际输出记录在 `docs/reviews/slice2-round1.md`。
 
 ## 未实现
 

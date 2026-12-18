@@ -24,7 +24,7 @@ version = "1.0"
 definition = "Share of triggered occurrences with explicit execution start evidence."
 source_fields = ["expected_occurrences.status", "observations.startedAt", "observations.dispatchedAt", "observations.launchedAt"]
 evidence_index = "expected_occurrences.evidence_ref links to observations.source_id"
-inclusion_rule = "Only status=fired occurrences enter the denominator; skipped_precheck and missed are excluded."
+inclusion_rule = "Only windowed occurrences with normalized occurrence status=fired enter the denominator; they remain in the denominator even when the linked run has no startedAt, dispatchedAt, or launchedAt evidence. skipped_precheck and missed occurrences are excluded."
 window = "YYYY-MM-DD IANA timezone business-local day, left-closed right-open"
 timezone = "Window IANA timezone converted to UTC"
 missing_rule = "Missing start evidence remains in denominator and not numerator"

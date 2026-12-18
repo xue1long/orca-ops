@@ -48,7 +48,9 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
             in_window.append(item)
     if metric_id == "A02":
         relevant = [item for item in in_window if item.get("status") == "fired"]
-        n = sum(any(item.get(field) for field in ("startedAt", "dispatchedAt", "launchedAt", "started_at", "dispatched_at", "launched_at")) for item in relevant)
+        n = sum(any((item.get("run") if isinstance(item.get("run"), dict) else item).get(field)
+                    for field in ("startedAt", "dispatchedAt", "launchedAt", "started_at", "dispatched_at", "launched_at"))
+                for item in relevant)
         unknown = 0
         exclusions = []
     elif metric_id == "A04":

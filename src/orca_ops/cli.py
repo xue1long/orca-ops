@@ -280,7 +280,9 @@ def main(argv: list[str] | None = None) -> int:
                 by_automation = {item["applies_to"]["automation_id"]: item for item in predicates}
                 for occurrence in occurrences:
                     run = payloads.get(str(occurrence.get("evidence_ref") or ""), {})
-                    item = {**occurrence, **run}
+                    # Occurrence fields (including normalized status) own the top-level
+                    # namespace. Raw observation fields stay nested so they cannot shadow it.
+                    item = {**occurrence, "run": run}
                     if args.metric == "A04":
                         predicate = by_automation.get(str(occurrence.get("automation_id")))
                         if predicate:

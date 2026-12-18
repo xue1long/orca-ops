@@ -18,6 +18,56 @@ from orca_ops.storage import append_collection_attempts
 ROOT = Path(__file__).parents[1]
 
 
+def _prose_assertion_violations(source):
+    """Return prose asserts in test/helper call chains that read Markdown."""
+    import ast
+    import re
+
+    tree = ast.parse(source)
+    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    calls = {name: {node.func.id for node in ast.walk(function)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions}
+             for name, function in functions.items()}
+    readers = set()
+    md_references = set()
+    for name, function in functions.items():
+        for node in ast.walk(function):
+            if isinstance(node, ast.Call):
+                call_text = ast.get_source_segment(source, node) or ""
+                method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+                if method in {"read", "read_text", "read_bytes", "readline", "readlines", "open"} or (isinstance(node.func, ast.Name) and node.func.id == "open"):
+                    readers.add(name)
+                if ".md" in call_text or any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ".md" in part.value for part in ast.walk(node)):
+                    md_references.add(name)
+
+    markdown_roots = set()
+    for root in (name for name in functions if name.startswith("test_")):
+        reachable = set()
+        pending = [root]
+        while pending:
+            current = pending.pop()
+            if current in reachable:
+                continue
+            reachable.add(current)
+            pending.extend(calls[current] - reachable)
+        # A markdown path may be passed to a helper with a differently named
+        # parameter, so the reader and the path reference can be in separate funcs.
+        if reachable & readers and reachable & md_references:
+            markdown_roots.update(reachable)
+
+    violations = []
+    for name in markdown_roots:
+        for node in ast.walk(functions[name]):
+            if not isinstance(node, ast.Assert):
+                continue
+            for child in ast.walk(node.test):
+                if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    value = child.value
+                    if any(char.isspace() or ord(char) > 127 for char in value) and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", value):
+                        violations.append((name, node.lineno, value))
+    return violations
+
+
 def plans():
     return [{"automation_id": "a1", "schedule_revision": 1, "timezone": "UTC",
              "rrule": "FREQ=HOURLY;BYMINUTE=0", "grace_minutes": 5,
@@ -684,20 +734,68 @@ def test_slice2_window_end_is_excluded():
     assert got["d"] == 0 and got["status"] == "N/A"
 
 
+def _seed_cli_metric_ledger(db_path):
+    db = init_db(db_path)
+    upsert_occurrences(db, [{"occurrence_key": "slot-1", "automation_id": "a1", "schedule_revision": "1",
+        "scheduled_at": "2026-12-19T09:00:00+00:00", "due_at": "2026-12-19T09:00:00+00:00",
+        "timezone": "UTC", "occurrence_kind": "scheduled", "status": "fired", "occurred_at": "2026-12-19T09:01:00+00:00",
+        "evidence_ref": "run:r1", "late": 0, "grace_until": "2026-12-19T09:05:00+00:00", "pending": 0, "planned": 1}])
+    upsert_observations(db, [{"id": "r1", "automationId": "a1", "source_id": "run:r1", "observed_at": "2026-12-19T09:02:00Z",
+        "status": "completed", "startedAt": "2026-12-19T09:01:00Z", "trigger": "scheduled",
+        "outputSnapshot": {"truncated": False}, "error": None}])
+    db.close()
+
+
+def _run_cli_metric(db_path, metric, capsys, config_dir=None):
+    args = ["--db", str(db_path)]
+    if config_dir:
+        args += ["--config-dir", str(config_dir)]
+    args += ["evaluate", "--metric", metric, "--window", "2026-12-19 UTC", "--json"]
+    assert main(args) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_slice2_a01_cli_counts_fired_occurrence_from_real_ledger(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed_cli_metric_ledger(db_path)
+    got = _run_cli_metric(db_path, "A01", capsys)
+    assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
+
+
+def test_slice2_a02_cli_keeps_occurrence_status_when_run_is_completed(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed_cli_metric_ledger(db_path)
+    got = _run_cli_metric(db_path, "A02", capsys)
+    assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
+
+
+def test_slice2_a04_cli_counts_due_pass_predicate_from_real_ledger(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed_cli_metric_ledger(db_path)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("metrics.toml").write_text((ROOT / "config/metrics.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    config_dir.joinpath("acceptance.toml").write_text('''version = "1.0"\n[[acceptance]]\nid = "test"\nversion = 1\napplies_to = { automation_id = "a1" }\non_missing_field = "NOT_RUN"\nchecks = [\n  { id = "status", method = "field_eq", field = "status", value = "completed" },\n  { id = "snapshot", method = "field_eq", field = "outputSnapshot.truncated", value = false },\n  { id = "no-error", method = "field_falsy", field = "error" },\n]\n''', encoding="utf-8")
+    got = _run_cli_metric(db_path, "A04", capsys, config_dir)
+    assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
+
+
 def test_slice2_prose_assertion_lint():
-    import ast
-    import re
+    # Automatic self-proof: cover Path.open().read(), wrapped read_text(),
+    # and an MD-reading helper called by a prose-asserting helper.
+    bad_samples = [
+        '''def test_doc():\n    text = Path("docs/a.md").open().read()\n    assert "说明 散文" in text\n''',
+        '''def test_doc():\n    parts = [Path("docs/a.md").read_text()]\n    assert "说明 散文" in parts[0]\n''',
+        '''def load_doc(path):\n    return Path(path).open().read()\ndef prose_check(value):\n    assert "说明 散文" in value\ndef test_doc():\n    prose_check(load_doc("docs/a.md"))\n''',
+    ]
+    for sample in bad_samples:
+        assert _prose_assertion_violations(sample)
+    legal = '''def load_doc(path):\n    return Path(path).open().read()\ndef check(value):\n    assert "pages_fetched" in value\ndef test_doc():\n    check(load_doc("docs/a.md"))\n'''
+    assert _prose_assertion_violations(legal) == []
+
     for path in (ROOT / "tests").glob("test_*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        doc_vars = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "read_text":
-                if "docs" in ast.get_source_segment(path.read_text(encoding="utf-8"), node.value):
-                    doc_vars.update(target.id for target in node.targets if isinstance(target, ast.Name))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assert) and any(isinstance(child, ast.Name) and child.id in doc_vars for child in ast.walk(node.test)):
-                literals = [child.value for child in ast.walk(node.test) if isinstance(child, ast.Constant) and isinstance(child.value, str)]
-                assert all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", value) for value in literals)
+        violations = _prose_assertion_violations(path.read_text(encoding="utf-8"))
+        assert not violations, f"prose assertion against Markdown in {path}: {violations}"
 def test_f14_late_event_evaluate_revision_persists_reason(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     db = init_db(db_path)
