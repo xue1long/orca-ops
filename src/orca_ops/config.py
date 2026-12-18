@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import tomllib
+import re
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 class ConfigError(ValueError):
@@ -41,4 +43,29 @@ def load_plans(path: str | Path) -> list[dict[str, Any]]:
         required = ("automation_id", "schedule_revision", "timezone", "rrule", "grace_minutes", "acceptance_predicate_ref")
         if not isinstance(plan, dict) or any(key not in plan for key in required):
             raise ConfigError(f"{path.name}: each plan needs {', '.join(required)}")
+        for field in ("automation_id", "schedule_revision", "acceptance_predicate_ref"):
+            value = str(plan[field])
+            if len(value) > 128 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", value):
+                raise ConfigError(f"{path.name}: invalid {field} format (maximum 128 characters)")
+        try:
+            ZoneInfo(str(plan["timezone"]))
+        except (ZoneInfoNotFoundError, ValueError, TypeError):
+            raise ConfigError(f"{path.name}: invalid timezone; use an installed IANA timezone") from None
+        rule = str(plan["rrule"]).split(";")
+        if len(str(plan["rrule"])) > 128 or any("=" not in part for part in rule):
+            raise ConfigError(f"{path.name}: invalid rrule; supported frequencies are HOURLY and DAILY")
+        parts = dict(part.split("=", 1) for part in rule)
+        try:
+            freq = parts.get("FREQ")
+            if freq == "HOURLY":
+                if set(parts) - {"FREQ", "BYMINUTE"}: raise ValueError
+                minute = int(parts.get("BYMINUTE", "0"))
+                if not 0 <= minute <= 59: raise ValueError
+            elif freq == "DAILY":
+                if set(parts) - {"FREQ", "BYHOUR", "BYMINUTE"}: raise ValueError
+                hour, minute = int(parts["BYHOUR"]), int(parts.get("BYMINUTE", "0"))
+                if not 0 <= hour <= 23 or not 0 <= minute <= 59: raise ValueError
+            else: raise ValueError
+        except (KeyError, ValueError):
+            raise ConfigError(f"{path.name}: invalid rrule; supported frequencies are HOURLY and DAILY") from None
     return plans

@@ -98,3 +98,9 @@ SQLite 字段与哨兵扫描：observations.payload_json 未发现正文键或�
 ## 未实现指标
 
 除 A01 与顶部 DQ01 freshness 展示外，未实现 A02、A04、A06、A07、R01、R06a、R06b、R06c 及附件 A 的其余扩展指标。也未实现 Signal、Issue、Repair、ApprovalRef、自动修复或全量 MVP 数据契约。
+
+## 配置校验与保守缺省
+
+reconcile 在创建或打开可写台账前加载并语义校验计划：必需字段、automation/ref 标识格式与长度、IANA 时区，以及 HOURLY/DAILY 支持的 RRULE 字段和值。配置错误统一输出单行通用字段提示，不回显配置值或绝对路径；任何未预期异常也由 CLI 转为单行错误。
+
+槽位没有到期后逐槽采集观测时，缺省状态为 `unknown`。只有同 automation 的观测时间不早于该槽位 `grace_until` 且该观测未截断，才判 `missed`；旧的 automation 级完整性开关已删除。传入观测列表时，既有按槽位判定保持不变。

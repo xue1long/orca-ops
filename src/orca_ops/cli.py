@@ -237,6 +237,9 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, MetricError, RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"orca-ops: {exc}", file=sys.stderr)
         return 2
+    except Exception:
+        print("orca-ops: operation failed", file=sys.stderr)
+        return 2
     return 0
 
 

@@ -51,7 +51,7 @@ def _slots(plan: dict[str, Any], start: datetime, end: datetime):
         raise ValueError("unsupported plan recurrence in field rrule; allowed frequencies are HOURLY and DAILY")
 
 
-def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, str], observations: list[dict[str, Any]] | None = None, *, as_of: str | None = None, collection_complete: bool | set[str] = True, collection_observations: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, str], observations: list[dict[str, Any]] | None = None, *, as_of: str | None = None, collection_observations: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     start, end = map(_utc, window)
     now = _utc(as_of) if as_of else datetime.now(timezone.utc)
     runs = list(observations or [])
@@ -95,12 +95,7 @@ def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, s
                 else:
                     status, occurred, evidence, pending = "missed", None, None, False
             else:
-                plan_collection_complete = (str(plan["automation_id"]) in collection_complete) if isinstance(collection_complete, set) else collection_complete
-                if not plan_collection_complete:
-                    status, occurred, evidence, pending = "unknown", None, None, False
-                else:
-                    basis = None
-                    status, occurred, evidence, pending = "missed", None, None, False
+                status, occurred, evidence, pending = "unknown", None, None, False
             result.append({"occurrence_key": key, "occurrence_id": identity,
                 "automation_id": str(plan["automation_id"]), "schedule_revision": str(plan["schedule_revision"]),
                 "scheduled_at": scheduled.isoformat(), "due_at": due.isoformat(), "grace_until": grace_until.isoformat(),

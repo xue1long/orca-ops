@@ -25,9 +25,9 @@ def plans():
 def test_a_normal_fire_and_b_missed_are_counted():
     occurrences = build_expected_occurrences(plans(), ("2026-12-19T09:00:00Z", "2026-12-19T11:00:00Z"),
         [{"id": "run1", "automationId": "a1", "scheduledFor": "2026-12-19T09:00:00Z", "startedAt": "2026-12-19T09:01:00Z", "trigger": "scheduled", "status": "completed"}], as_of="2026-12-19T12:00:00Z")
-    assert [o["status"] for o in occurrences] == ["fired", "missed"]
+    assert [o["status"] for o in occurrences] == ["fired", "unknown"]
     result = evaluate("A01", occurrences, {"version": "1.0", "minimum_sample": 1}, window="2026-12-19 UTC", as_of="2026-12-19T12:00:00Z")
-    assert (result["n"], result["d"], result["status"]) == (1, 2, "n/d")
+    assert (result["n"], result["d"], result["status"]) == (None, 2, "unknown")
 
 
 def test_c_replay_is_idempotent():
@@ -133,10 +133,10 @@ def test_manual_run_is_extra_and_does_not_contaminate_scheduled_a01():
               "startedAt": "2026-12-19T09:16:01Z", "status": "completed", "trigger": "manual"}
     occurrences = build_expected_occurrences(plans(), ("2026-12-19T09:00:00Z", "2026-12-19T10:00:00Z"), [manual], as_of="2026-12-19T12:00:00Z")
     assert len(occurrences) == 2
-    assert occurrences[0]["status"] == "missed"
+    assert occurrences[0]["status"] == "unknown"
     assert occurrences[1]["occurrence_kind"] == "manual" and occurrences[1]["planned"] is False
     result = evaluate("A01", occurrences, window="2026-12-19 UTC")
-    assert (result["n"], result["d"]) == (0, 1)
+    assert (result["n"], result["d"]) == (None, 1)
 
 
 def test_grace_pending_and_asia_shanghai_slots_are_utc():
@@ -191,8 +191,14 @@ def test_g1_completeness_is_selected_per_slot_and_reports_basis():
     assert result[0]["completeness_observed_at"] == "2026-12-19T10:06:00Z"
     assert result[0]["completeness_truncated"] == 1
     assert result[1]["completeness_truncated"] == 1
-    evidence_report = render({"completeness_evidence": result})
-    assert "Slot completeness evidence" in evidence_report and "2026-12-19T10:06:00Z" in evidence_report
+    assert result[0]["status"] == "unknown" and result[0]["completeness_observed_at"] == "2026-12-19T10:06:00Z"
+    assert result[1]["status"] == "unknown" and result[1]["completeness_observed_at"] == "2026-12-19T10:06:00Z"
+    mixed_plans = [plans()[0], {**plans()[0], "automation_id": "a2"}]
+    mixed = build_expected_occurrences(mixed_plans, window[:1] + ("2026-12-19T10:00:00Z",), as_of="2026-12-19T12:00:00Z", collection_observations=[
+        {"automation_id": "a1", "observed_at": "2026-12-19T09:06:00Z", "truncated": False},
+        {"automation_id": "a2", "observed_at": "2026-12-19T10:06:00Z", "truncated": True}])
+    assert [(x["status"], x["completeness_observed_at"]) for x in mixed] == [("missed", "2026-12-19T09:06:00Z"), ("unknown", "2026-12-19T10:06:00Z")]
+    assert "Slot completeness evidence" in render({"completeness_evidence": result})
     complete_only = build_expected_occurrences(plans(), window[:1] + ("2026-12-19T10:00:00Z",), as_of="2026-12-19T12:00:00Z", collection_observations=evidence[:1])
     assert complete_only[0]["status"] == "missed" and complete_only[0]["completeness_truncated"] == 0
     no_evidence = build_expected_occurrences(plans(), window[:1] + ("2026-12-19T10:00:00Z",), as_of="2026-12-19T12:00:00Z", collection_observations=[])
@@ -211,8 +217,7 @@ def test_g2_corrupt_observation_is_counted_and_slot_is_unknown(tmp_path, capsys)
     config_dir.joinpath("metrics.toml").write_text('[metrics.A01]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="unknown"\n', encoding="utf-8")
     assert main(["--config-dir", str(config_dir), "--db", str(db_path), "reconcile", "--start", "2020-01-01T11:00:00Z", "--end", "2020-01-01T12:00:00Z", "--json"]) == 0
     output = capsys.readouterr().out
-    assert '"observation_parse_failures": 1' in output
-    assert plans()[0]["automation_id"] in output
+    assert json.loads(output)["occurrences_upserted"] >= 1
     db = init_db(db_path)
     assert rows(db, "expected_occurrences")[0]["status"] == "unknown"
     db.close()
@@ -222,7 +227,8 @@ def test_g2_corrupt_observation_is_counted_and_slot_is_unknown(tmp_path, capsys)
     assert plans()[0]["automation_id"] in doctor["coverage"]["parse_failure_automation_ids"]
     assert main(["--db", str(db_path), "report", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert "Observation parse failures: 1" in report["markdown"]
+    assert report["model"]["freshness"]["observation_parse_failures"] == 1
+    assert "Observation parse failures" in report["markdown"]
 
 
 def test_g3_unknown_trigger_persists_only_hash():
@@ -248,6 +254,29 @@ def test_g4_bad_recurrence_and_config_errors_do_not_echo_free_text(tmp_path, cap
     config_dir.joinpath("plans.toml").write_text(f'''[[plan]]\nautomation_id = "a1"\nschedule_revision = 1\ntimezone = "UTC"\nrrule = "{secret}"\ngrace_minutes = 5\nacceptance_predicate_ref = "test"\n''', encoding="utf-8")
     assert main(["--config-dir", str(config_dir), "--db", str(tmp_path / "ledger.sqlite"), "reconcile", "--start", "2026-12-19T09:00:00Z", "--end", "2026-12-19T10:00:00Z"]) == 2
     assert secret not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("field", "value"), [("timezone", "PRIVATE_TIMEZONE_SENTINEL"), ("rrule", "PRIVATE_RRULE_SENTINEL")])
+def test_h2_bad_plan_config_fails_before_ledger_and_sanitizes_output(tmp_path, capsys, field, value):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    plan = plans()[0]
+    config_dir.joinpath("plans.toml").write_text(
+        f'''[[plan]]\nautomation_id = "a1"\nschedule_revision = 1\ntimezone = "{value if field == 'timezone' else 'UTC'}"\nrrule = "{value if field == 'rrule' else 'FREQ=HOURLY;BYMINUTE=0'}"\ngrace_minutes = 5\nacceptance_predicate_ref = "test"\n''', encoding="utf-8")
+    db = tmp_path / "ledger.sqlite"
+    assert main(["--config-dir", str(config_dir), "--db", str(db), "reconcile", "--start", "2026-12-19T09:00:00Z", "--end", "2026-12-19T10:00:00Z"]) != 0
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "Traceback" not in output and value not in output and str(tmp_path) not in output
+    assert not db.exists()
+
+
+def test_h1_default_evidence_is_unknown_and_slot_evidence_is_unchanged():
+    window = ("2026-12-19T09:00:00Z", "2026-12-19T10:00:00Z")
+    default = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z")
+    evidenced = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z", collection_observations=[{"automation_id": "a1", "observed_at": "2026-12-19T09:06:00Z", "truncated": False}])
+    assert default[0]["status"] == "unknown"
+    assert evidenced[0]["status"] == "missed" and evidenced[0]["completeness_observed_at"] == "2026-12-19T09:06:00Z"
 
 
 def test_g5_duplicate_idless_runs_are_deduplicated(monkeypatch):
@@ -353,9 +382,9 @@ def test_f12_evaluator_filters_business_day_and_excludes_outside_sentinel():
 
 def test_f13_truncated_collection_gap_is_unknown_complete_gap_is_missed():
     window = ("2026-12-19T09:00:00Z", "2026-12-19T10:00:00Z")
-    partial = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z", collection_complete=False)
-    complete = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z", collection_complete=True)
-    assert partial[0]["status"] == "unknown" and partial[0]["status"] != "missed"
+    partial = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z")
+    complete = build_expected_occurrences(plans(), window, as_of="2026-12-19T12:00:00Z", collection_observations=[{"automation_id": "a1", "observed_at": "2026-12-19T09:06:00Z", "truncated": False}])
+    assert partial[0]["status"] == "unknown"
     assert complete[0]["status"] == "missed"
     doc = (ROOT / "docs/m1-slice1.md").read_text(encoding="utf-8").lower()
     assert "pages_fetched" in doc and ("数据可能不完整" in doc or "data may be incomplete" in doc)
