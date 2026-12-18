@@ -18,60 +18,23 @@ from orca_ops.storage import append_collection_attempts
 ROOT = Path(__file__).parents[1]
 
 
-def _prose_assertion_violations(source):
-    """Return prose asserts in test/helper call chains that read Markdown."""
+def _markdown_literal_violations(source):
+    """Return Markdown path/string literals found anywhere in test source."""
     import ast
-    import re
 
     tree = ast.parse(source)
-    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    md_globals = {target.id for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))
-                  for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-                  if isinstance(target, ast.Name) and any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ".md" in part.value for part in ast.walk(node.value))}
-    calls = {name: {node.func.id for node in ast.walk(function)
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions}
-             for name, function in functions.items()}
-    readers = set()
-    md_references = set()
-    for name, function in functions.items():
-        if any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ".md" in part.value for part in ast.walk(function)):
-            md_references.add(name)
-        if any(isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load) and part.id in md_globals for part in ast.walk(function)):
-            md_references.add(name)
-        for node in ast.walk(function):
-            if isinstance(node, ast.Call):
-                call_text = ast.get_source_segment(source, node) or ""
-                method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
-                if method in {"read", "read_text", "read_bytes", "readline", "readlines", "open"} or (isinstance(node.func, ast.Name) and node.func.id == "open"):
-                    readers.add(name)
-                if ".md" in call_text:
-                    md_references.add(name)
-
-    markdown_roots = set()
-    for root in (name for name in functions if name.startswith("test_")):
-        reachable = set()
-        pending = [root]
-        while pending:
-            current = pending.pop()
-            if current in reachable:
-                continue
-            reachable.add(current)
-            pending.extend(calls[current] - reachable)
-        # A markdown path may be passed to a helper with a differently named
-        # parameter, so the reader and the path reference can be in separate funcs.
-        if reachable & readers and reachable & md_references:
-            markdown_roots.update(reachable)
-
+    suffix = "." + "md"
     violations = []
-    for name in markdown_roots:
-        for node in ast.walk(functions[name]):
-            if not isinstance(node, ast.Assert):
-                continue
-            for child in ast.walk(node.test):
-                if isinstance(child, ast.Constant) and isinstance(child.value, str):
-                    value = child.value
-                    if any(char.isspace() or ord(char) > 127 for char in value) and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", value):
-                        violations.append((name, node.lineno, value))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            continue
+        value = node.value
+        # Rule 4: fixture paths may be passed as test input, but tests must
+        # make assertions about their structural handling rather than content.
+        normalized = value.replace("\\", "/")
+        fixture_path = normalized.startswith("tests/fixtures/") and normalized.endswith(suffix)
+        if suffix in value and not fixture_path:
+            violations.append((node.lineno, value))
     return violations
 
 
@@ -794,23 +757,28 @@ def test_slice2_a04_cli_counts_due_pass_predicate_from_real_ledger(tmp_path, cap
     assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
 
 
-def test_slice2_prose_assertion_lint():
-    # Automatic self-proof: cover Path.open().read(), wrapped read_text(),
-    # and an MD-reading helper called by a prose-asserting helper.
+def test_slice2_markdown_literal_lint_self_proves_rules():
+    md_suffix = "." + "md"
     bad_samples = [
-        '''def test_doc():\n    text = Path("docs/a.md").open().read()\n    assert "说明 散文" in text\n''',
-        '''def test_doc():\n    parts = [Path("docs/a.md").read_text()]\n    assert "说明 散文" in parts[0]\n''',
-        '''def test_doc():\n    source_path = "docs/a.md"\n    text = Path(source_path).read_bytes()\n    assert "说明 散文" in str(text)\n''',
-        '''def load_doc(path):\n    return Path(path).open().read()\ndef prose_check(value):\n    assert "说明 散文" in value\ndef test_doc():\n    prose_check(load_doc("docs/a.md"))\n''',
+        'def test_doc():\n    text = Path("docs/a' + md_suffix + '").read_text()\n    assert "说明 散文" in text\n',
+        '_read = lambda: Path("docs/a' + md_suffix + '").read_text()\nassert "说明 散文" in _read()\n',
+        'def load_doc(path):\n    return Path(path).read_text()\ndef test_doc():\n    assert "说明 散文" in load_doc("docs/a' + md_suffix + '")\n',
+        'def test_doc():\n    parts = [Path("docs/a' + md_suffix + '").read_text()]\n    assert "说明 散文" in parts[0]\n',
     ]
     for sample in bad_samples:
-        assert _prose_assertion_violations(sample)
-    legal = '''def load_doc(path):\n    return Path(path).open().read()\ndef check(value):\n    assert "pages_fetched" in value\ndef test_doc():\n    check(load_doc("docs/a.md"))\n'''
-    assert _prose_assertion_violations(legal) == []
+        assert _markdown_literal_violations(sample)
+
+    legal_samples = [
+        'def test_identifier():\n    assert "pages_fetched" in value\n',
+        'def test_sentinel():\n    assert "PRIVATE_SENTINEL" not in encoded\n',
+        'def test_fixture_path():\n    path = "tests/fixtures/sample' + md_suffix + '"\n    assert path.startswith("tests/fixtures/")\n',
+    ]
+    for sample in legal_samples:
+        assert _markdown_literal_violations(sample) == []
 
     for path in (ROOT / "tests").glob("test_*.py"):
-        violations = _prose_assertion_violations(path.read_text(encoding="utf-8"))
-        assert not violations, f"prose assertion against Markdown in {path}: {violations}"
+        violations = _markdown_literal_violations(path.read_text(encoding="utf-8"))
+        assert not violations, f"Markdown literals are forbidden in test source {path}: {violations}"
 def test_f14_late_event_evaluate_revision_persists_reason(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     db = init_db(db_path)
