@@ -11,7 +11,7 @@
 4. 配置文本拒绝 Unicode 类别 Cf 与 Cc。允许其他字符，包括中文。外部自由文本 `name` 与 `workspaceDisplayName` 可保留，最长 128 字符；超限截断并写入对应 `*Truncated` 标记，遇 Cf/Cc 拒绝采集。该类文本不进入指标公式字段。
 5. 时间窗口为左闭右开。采集尝试追加保存，run observation 按稳定 source ID 幂等；历史记录会持续增长，不自动删除或改写。保留期与压缩策略须待用户批准后另行实施。
 6. CLI 组合指标输入时，occurrence 的规范化字段保留在顶层，关联 run 的原始观测完整放入 `run` 子对象。命名空间冲突遵循明确优先级：顶层仅属于 occurrence，run 字段不得覆盖 occurrence 字段；A02 的启动证据从 `run` 读取，A04 谓词以 `run` 为输入。
-7. 散文断言 lint 采用 AST 检测测试函数及同文件 helper 的调用链。入口可达链同时引用 Markdown 路径并包含 `read_text`、`open` 或 `read` 调用时，该链内 assert 的字符串常量若含空白或非 ASCII 即违规；标识符形态字符串（如 `pages_fetched`）允许。常规 lint 用例向检测函数传入 `Path.open().read()`、容器包裹 `read_text()`、跨 helper 参数传递等坏样例，并用标识符样例验证不误伤。
+7. 散文断言 lint 采用 AST 检测测试函数及同文件 helper 的调用链。入口可达链同时引用 Markdown 路径（包括先赋给变量的路径）并包含 `read_text`、`read_bytes`、`open` 或 `read` 调用时，该链内 assert 的字符串常量若含空白或非 ASCII 即违规；标识符形态字符串（如 `pages_fetched`）允许。常规 lint 用例向检测函数传入 `Path.open().read()`、容器包裹 `read_text()`、变量路径、跨 helper 参数传递等坏样例，并用标识符样例验证不误伤。
 8. 指标口径回归必须覆盖 CLI 用户路径：真实 SQLite 台账经 `main([... "evaluate", ...])` 调用后断言 `n`、`d`、`status`。A01、A02、A04 各有 CLI 用例；库函数断言不能替代 CLI 回归，因为拼装、字段映射和持久化构成独立路径。
 
 ## 后果

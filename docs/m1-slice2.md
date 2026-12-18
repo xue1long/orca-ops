@@ -28,7 +28,7 @@
 | usage allowlist | 在 usage 注入 unknown 子键 | 子对象投影不含该键 | 同一变异矩阵测试检查序列化无 sentinel |
 | report fixture allowlist | 在 check fixture 注入额外敏感子键 | fixture model 丢弃该键 | pytest 断言敏感 sentinel 缺席 |
 | 谓词字段封闭性 | 给输入添加正文哨兵而不声明该字段 | 产生 NOT_RUN，不读正文 | pytest 检查结果结构和哨兵缺席 |
-| 散文断言 lint | AST 扫描测试函数及同文件 helper 的调用链，识别 Markdown 路径、文件读取调用（`read_text`、`open`、`read`）与其中 assert | 含空白或非 ASCII 的字符串断言违规；标识符形态常量允许 | lint 用例在内存中注入三种绕过样例（`Path.open().read()`、列表包裹 `read_text()`、不同形参名的 helper 传递），断言拦截；另注入合法标识符断言确认不误伤 |
+| 散文断言 lint | AST 扫描测试函数及同文件 helper 的调用链，识别 Markdown 路径（含先赋给变量的路径）、文件读取调用（`read_text`、`read_bytes`、`open`、`read`）与其中 assert | 含空白或非 ASCII 的字符串断言违规；标识符形态常量允许 | lint 用例在内存中注入四种绕过样例（`Path.open().read()`、列表包裹 `read_text()`、变量路径与 `read_bytes()`、不同形参名的 helper 传递），断言拦截；另注入合法标识符断言确认不误伤 |
 
 机器可读文档守卫不得对散文内容作断言。lint 通过 AST 建立同文件函数调用关系；若测试入口可达的调用链含 Markdown 路径引用和读取调用，则检查该链中各函数的 `assert` 字符串常量，包含空白或非 ASCII 即拒绝。自证样例直接传给检测函数，不依赖人工修改源码。
 

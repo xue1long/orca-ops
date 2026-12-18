@@ -25,19 +25,26 @@ def _prose_assertion_violations(source):
 
     tree = ast.parse(source)
     functions = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    md_globals = {target.id for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))
+                  for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+                  if isinstance(target, ast.Name) and any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ".md" in part.value for part in ast.walk(node.value))}
     calls = {name: {node.func.id for node in ast.walk(function)
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions}
              for name, function in functions.items()}
     readers = set()
     md_references = set()
     for name, function in functions.items():
+        if any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ".md" in part.value for part in ast.walk(function)):
+            md_references.add(name)
+        if any(isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load) and part.id in md_globals for part in ast.walk(function)):
+            md_references.add(name)
         for node in ast.walk(function):
             if isinstance(node, ast.Call):
                 call_text = ast.get_source_segment(source, node) or ""
                 method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
                 if method in {"read", "read_text", "read_bytes", "readline", "readlines", "open"} or (isinstance(node.func, ast.Name) and node.func.id == "open"):
                     readers.add(name)
-                if ".md" in call_text or any(isinstance(part, ast.Constant) and isinstance(part.value, str) and ".md" in part.value for part in ast.walk(node)):
+                if ".md" in call_text:
                     md_references.add(name)
 
     markdown_roots = set()
@@ -793,6 +800,7 @@ def test_slice2_prose_assertion_lint():
     bad_samples = [
         '''def test_doc():\n    text = Path("docs/a.md").open().read()\n    assert "说明 散文" in text\n''',
         '''def test_doc():\n    parts = [Path("docs/a.md").read_text()]\n    assert "说明 散文" in parts[0]\n''',
+        '''def test_doc():\n    source_path = "docs/a.md"\n    text = Path(source_path).read_bytes()\n    assert "说明 散文" in str(text)\n''',
         '''def load_doc(path):\n    return Path(path).open().read()\ndef prose_check(value):\n    assert "说明 散文" in value\ndef test_doc():\n    prose_check(load_doc("docs/a.md"))\n''',
     ]
     for sample in bad_samples:
