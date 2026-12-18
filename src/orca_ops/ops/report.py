@@ -21,8 +21,11 @@ def render(report_model: dict[str, Any]) -> str:
     if collection:
         lines.append(f"Collection: pages_fetched={collection.get('pages_fetched', 0)}, truncated={str(bool(collection.get('truncated'))).lower()}")
         lines.append(f"Observation parse failures: {collection.get('observation_parse_failures', 0)}")
+        lines.append(f"Collection failures: {collection.get('collection_failures', 0)}")
         if collection.get("parse_failure_automation_ids"):
             lines.append(f"Parse failure automation IDs: {', '.join(collection['parse_failure_automation_ids'])}")
+        if collection.get("collection_failure_automation_ids"):
+            lines.append(f"Collection failure automation IDs: {', '.join(collection['collection_failure_automation_ids'])}")
         if collection.get("truncated"):
             lines.append("WARNING: collection is truncated; metrics may be incomplete.")
         lines.append("")

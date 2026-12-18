@@ -30,7 +30,7 @@ def _readonly_db(path: Path) -> sqlite3.Connection | None:
 def _freshness(db: sqlite3.Connection | None) -> dict[str, Any]:
     required = 1
     if db is None:
-        return {"n": 0, "d": required, "ratio": "N/A", "last_success": "missing", "coverage": "0/1", "quality": "missing", "observation_parse_failures": 0, "parse_failure_automation_ids": []}
+        return {"n": 0, "d": required, "ratio": "N/A", "last_success": "missing", "coverage": "0/1", "quality": "missing", "observation_parse_failures": 0, "parse_failure_automation_ids": [], "collection_failures": 0, "collection_failure_automation_ids": []}
     observations = rows(db, "observations")
     count = len(observations)
     latest = _latest_collections(observations)
@@ -41,7 +41,8 @@ def _freshness(db: sqlite3.Connection | None) -> dict[str, Any]:
     failures = _parse_failure_summary(observations)
     return {"n": int(count > 0), "d": required, "ratio": "100%" if count else "N/A",
             "last_success": last_success or "missing", "coverage": f"{int(count > 0)}/1", "quality": state,
-            "truncated": truncated, "pages_fetched": pages_fetched, **failures}
+            "truncated": truncated, "pages_fetched": pages_fetched, **failures,
+            **_collection_failure_summary(observations)}
 
 
 def _parse_failure_summary(observations: list[dict[str, Any]]) -> dict[str, Any]:
@@ -54,6 +55,20 @@ def _parse_failure_summary(observations: list[dict[str, Any]]) -> dict[str, Any]
             count += 1
             failed_ids.add(str(item.get("automation_id", "unknown")))
     return {"observation_parse_failures": count, "parse_failure_automation_ids": sorted(failed_ids)}
+
+
+def _collection_failure_summary(observations: list[dict[str, Any]]) -> dict[str, Any]:
+    failed_ids = set()
+    count = 0
+    for item in observations:
+        try:
+            payload = json.loads(item["payload_json"])
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(payload, dict) and payload.get("collection_failed") is True:
+            count += 1
+            failed_ids.add(str(item.get("automation_id", "unknown")))
+    return {"collection_failures": count, "collection_failure_automation_ids": sorted(failed_ids)}
 
 
 def _latest_collections(observations: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -95,15 +110,15 @@ def _emit(value: Any, as_json: bool) -> None:
 
 def _project_report_model(raw: dict[str, Any]) -> dict[str, Any]:
     """Allowlist synthetic report input too, so fixture data cannot echo arbitrary text."""
-    freshness_fields = ("n", "d", "ratio", "last_success", "coverage", "quality", "truncated", "pages_fetched", "observation_parse_failures", "parse_failure_automation_ids")
-    metric_fields = ("metric_id", "metric_version", "window", "n", "d", "status", "as_of", "evidence_refs")
+    freshness_fields = ("n", "d", "ratio", "last_success", "coverage", "quality", "truncated", "pages_fetched", "observation_parse_failures", "parse_failure_automation_ids", "collection_failures", "collection_failure_automation_ids")
+    metric_fields = ("metric_id", "metric_version", "window", "n", "d", "status", "as_of", "evidence_refs", "exclusions", "exclusion_count", "unknown_count")
     model = {"as_of": raw.get("as_of", "unknown"),
             "freshness": {key: raw["freshness"][key] for key in freshness_fields if key in raw.get("freshness", {})},
             "metrics": [{key: metric[key] for key in metric_fields if key in metric} for metric in raw.get("metrics", []) if isinstance(metric, dict)],
             "occurrence_summary": [{key: item[key] for key in ("automation_id", "generated", "fired", "skipped_precheck", "missed", "pending", "unknown") if key in item} for item in raw.get("occurrence_summary", []) if isinstance(item, dict)],
             "additional_runs": [{key: item[key] for key in ("automation_id", "evidence_ref", "occurrence_kind", "status") if key in item} for item in raw.get("additional_runs", []) if isinstance(item, dict)]}
     if "collection" in raw:
-        model["collection"] = {key: raw["collection"][key] for key in ("pages_fetched", "truncated", "complete", "observation_parse_failures", "parse_failure_automation_ids") if key in raw["collection"]}
+        model["collection"] = {key: raw["collection"][key] for key in ("pages_fetched", "truncated", "complete", "observation_parse_failures", "parse_failure_automation_ids", "collection_failures", "collection_failure_automation_ids") if key in raw["collection"]}
     if "completeness_evidence" in raw:
         model["completeness_evidence"] = [{key: item[key] for key in ("automation_id", "scheduled_at", "status", "completeness_observed_at", "completeness_truncated") if key in item} for item in raw["completeness_evidence"] if isinstance(item, dict)]
     return model
@@ -128,7 +143,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.automation_id:
                 projected = [item for item in projected if str(item["id"]) in args.automation_id]
             for automation in list(projected):
-                collected_runs = collect_runs(str(automation["id"]))
+                try:
+                    collected_runs = collect_runs(str(automation["id"]))
+                except RuntimeError:
+                    automation["collection_failed"] = True
+                    automation["collection_truncated"] = True
+                    continue
                 automation["collection_truncated"] = bool(automation.get("collection_truncated") or collected_runs.truncated)
                 automation["pages_fetched"] = max(int(automation.get("pages_fetched", 1)), collected_runs.pages_fetched)
                 for run in collected_runs:
@@ -146,8 +166,11 @@ def main(argv: list[str] | None = None) -> int:
                 truncated=any(item.get("collection_truncated", False) for item in projected),
                 pages_fetched=max((int(item.get("pages_fetched", 1)) for item in projected), default=0))
             db.close()
-            _emit({"observations_upserted": written}, args.json)
-            return 0
+            failures = sum(bool(item.get("collection_failed")) for item in projected)
+            _emit({"observations_upserted": written, "collection_failures": failures,
+                   "collection_failure_automation_ids": sorted(str(item["id"]) for item in projected if item.get("collection_failed")),
+                   "status": "partial" if failures else "ok"}, args.json)
+            return 2 if failures else 0
         if args.command == "reconcile":
             start, end = _validate_time(args.start), _validate_time(args.end)
             plans = load_plans(config_dir / "plans.toml")
@@ -263,7 +286,7 @@ def _collection_summary(db: sqlite3.Connection | None) -> dict[str, Any]:
     pages = sum(item["pages_fetched"] for item in latest.values())
     truncated = any(item["truncated"] for item in latest.values())
     return {"pages_fetched": pages, "truncated": truncated, "complete": bool(observations) and not truncated,
-            **_parse_failure_summary(observations)}
+            **_parse_failure_summary(observations), **_collection_failure_summary(observations)}
 
 
 if __name__ == "__main__":

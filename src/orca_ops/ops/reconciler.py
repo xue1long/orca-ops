@@ -89,7 +89,10 @@ def build_expected_occurrences(plans: list[dict[str, Any]], window: tuple[str, s
                 candidates = [item for item in collection_observations
                               if str(item.get("automation_id")) == str(plan["automation_id"])
                               and item.get("observed_at") and _utc(item["observed_at"]) >= grace_until]
-                basis = max(candidates, key=lambda item: str(item["observed_at"])) if candidates else None
+                complete_candidates = [item for item in candidates if not item.get("truncated")]
+                basis = (max(complete_candidates, key=lambda item: str(item["observed_at"]))
+                         if complete_candidates else
+                         max(candidates, key=lambda item: str(item["observed_at"])) if candidates else None)
                 if basis is None or basis.get("truncated"):
                     status, occurred, evidence, pending = "unknown", None, None, False
                 else:

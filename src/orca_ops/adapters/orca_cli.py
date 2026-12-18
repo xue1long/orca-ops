@@ -145,13 +145,13 @@ def collect_runs(automation_id: str) -> CollectedRuns:
         if code:
             raise RuntimeError(f"orca automations runs failed with exit code {code}")
         payload = _result_payload(payload)
-        records = payload if isinstance(payload, list) else payload.get("runs", []) if isinstance(payload, dict) else None
+        records = payload if isinstance(payload, list) else payload.get("runs") if isinstance(payload, dict) and "runs" in payload else None
         if not isinstance(records, list):
             raise RuntimeError("orca automations runs JSON has no runs list")
         pages += 1
         for record in records:
             if not isinstance(record, dict):
-                continue
+                raise RuntimeError("orca automations runs JSON contains an invalid record")
             projected_record = project_run(record)
             identity = str(record.get("id", ""))
             if not identity:
@@ -184,14 +184,14 @@ def collect_automations() -> list[dict[str, Any]]:
         raise RuntimeError(f"orca automations list failed with exit code {code}")
     payload = _result_payload(payload)
     truncated = bool(isinstance(payload, dict) and (payload.get("truncated") or payload.get("hasMore") or payload.get("nextCursor")))
-    records = payload if isinstance(payload, list) else payload.get("automations", payload.get("items", [])) if isinstance(payload, dict) else None
+    records = payload if isinstance(payload, list) else payload.get("automations") if isinstance(payload, dict) and "automations" in payload else None
     if not isinstance(records, list):
         raise RuntimeError("orca automations list JSON has no automation list")
     observed_at = datetime.now(timezone.utc).isoformat()
     projected = []
     for raw in records:
         if not isinstance(raw, dict):
-            continue
+            raise RuntimeError("orca automations list JSON contains an invalid record")
         item = project_automation(raw)
         if not item.get("id"):
             continue

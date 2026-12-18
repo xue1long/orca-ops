@@ -43,9 +43,11 @@ report `--json` 的 `model` 是 Markdown 的超集，只多纯结构字段（fre
 
 采集 runs 会按 `nextCursor` 跟取全部页面并按 run ID 去重；无 ID 记录按投影内容的规范化哈希去重。结果记录真实 `pages_fetched`。若接口仍报告截断、缺少后续 cursor 或 cursor 异常，保留 `truncated=true`，报告显示页数并提示 A01 数据可能不完整。
 
-完整性按每个计划槽位判断：仅在 `observed_at >= grace_until` 的观测中选择时间最新的一条；该观测数据库列 `truncated=0` 且槽位没有匹配 run 时判 `missed`，该观测 `truncated=1` 时判 `unknown`。没有任何到达 grace 界的观测时也判 `unknown`。观测行保存所用 `completeness_observed_at` 和 `completeness_truncated`，报告逐槽位显示依据时间/状态；数据库列是截断状态唯一真值，payload 中的同名值不参与判定。
+完整性按每个计划槽位判断：候选为同 automation 且 `observed_at >= grace_until` 的观测。候选为空时为 `unknown`；候选中只要存在一条 `truncated=0` 的完整观测，且槽位没有匹配 run，就判 `missed`；候选全被截断时为 `unknown`。取证依据优先选时间最新的完整观测；若没有完整观测，则选最新的截断观测作为 `unknown` 的依据。观测行保存所用 `completeness_observed_at` 和 `completeness_truncated`，报告逐槽位显示依据时间/状态；数据库列是截断状态唯一真值，payload 中的同名值不参与判定。
 
 对账遇到无法解析的 observation payload 时继续处理其他观测，但将该行按数据库中的 automation ID 和时间作为截断/未知完整性证据，避免把损坏记录造成的缺 run 误判为 missed。损坏行条数及 automation ID 列表以 `observation_parse_failures` / `parse_failure_automation_ids` 结构化呈现在 `doctor --json` 与报告中；报告 Markdown 显示失败条数与 ID。
+
+采集器只将明确的空 list 视为零条记录；响应缺少 `runs` / `automations` 字段、字段不是 list、记录不是对象或命令退出失败都会报错。runs 子采集失败会把对应 automation 的采集标为截断并记录 `collection_failed`，该观测可保留用于诊断，但不能作为完整性证据；失败计数与 automation ID 在采集结果、`doctor --json` 和报告 JSON model 中可见。完整空采集与采集失败因此有不同状态。
 
 ## 本轮逐项修复
 
@@ -101,6 +103,6 @@ SQLite 字段与哨兵扫描：observations.payload_json 未发现正文键或�
 
 ## 配置校验与保守缺省
 
-reconcile 在创建或打开可写台账前加载并语义校验计划：必需字段、automation/ref 标识格式与长度、IANA 时区，以及 HOURLY/DAILY 支持的 RRULE 字段和值。配置错误统一输出单行通用字段提示，不回显配置值或绝对路径；任何未预期异常也由 CLI 转为单行错误。
+reconcile 在创建或打开可写台账前加载并语义校验计划。校验清单：可选根 `version` 必须是数字点分版本；根只接受 `version` 与 `plan`。`automation_id` 与 `acceptance_predicate_ref` 必须是 1–128 字符受限标识；`schedule_revision` 必须是正整数或 1–128 字符受限标识；`grace_minutes` 必须是 0–10080 的整数；`timezone` 必须是已安装的 IANA 时区；`rrule` 必须是至多 128 字符、无重复键的支持形式：HOURLY 可含 BYMINUTE（0–59），DAILY 必须含 BYHOUR（0–23）并可含 BYMINUTE（0–59），不接受额外组成部分。可选 `workspace_mode` 目前只接受 `existing`；可选 `precheck` 是至多 128 字符的相对命令标识。错误统一指出文件名、字段与约束，不回显配置值或绝对路径；任何未预期异常也由 CLI 转为单行错误。
 
-槽位没有到期后逐槽采集观测时，缺省状态为 `unknown`。只有同 automation 的观测时间不早于该槽位 `grace_until` 且该观测未截断，才判 `missed`；旧的 automation 级完整性开关已删除。传入观测列表时，既有按槽位判定保持不变。
+槽位没有到期后逐槽采集观测时，缺省状态为 `unknown`。完整采集足以证明其观测时刻不存在该运行；截断采集永远不能证明缺失。旧的 automation 级完整性开关已删除。

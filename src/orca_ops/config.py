@@ -36,6 +36,9 @@ def load_metrics(path: str | Path) -> dict[str, dict[str, Any]]:
 
 def load_plans(path: str | Path) -> list[dict[str, Any]]:
     raw = load_toml(path)
+    if (set(raw) - {"version", "plan"} or
+            ("version" in raw and (not isinstance(raw["version"], str) or not re.fullmatch(r"[0-9]+\.[0-9]+", raw["version"])) )):
+        raise ConfigError(f"{Path(path).name}: version must be a numeric dotted version and root fields must be supported")
     plans = raw.get("plan")
     if not isinstance(plans, list):
         raise ConfigError(f"{path.name}: expected [[plan]] entries")
@@ -43,18 +46,46 @@ def load_plans(path: str | Path) -> list[dict[str, Any]]:
         required = ("automation_id", "schedule_revision", "timezone", "rrule", "grace_minutes", "acceptance_predicate_ref")
         if not isinstance(plan, dict) or any(key not in plan for key in required):
             raise ConfigError(f"{path.name}: each plan needs {', '.join(required)}")
-        for field in ("automation_id", "schedule_revision", "acceptance_predicate_ref"):
-            value = str(plan[field])
-            if len(value) > 128 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", value):
-                raise ConfigError(f"{path.name}: invalid {field} format (maximum 128 characters)")
+        allowed = {*required, "workspace_mode", "precheck"}
+        if set(plan) - allowed:
+            raise ConfigError(f"{path.name}: plan contains unsupported fields")
+        if "workspace_mode" in plan and plan["workspace_mode"] != "existing":
+            raise ConfigError(f"{path.name}: workspace_mode must be existing")
+        if "precheck" in plan:
+            precheck = plan["precheck"]
+            if not isinstance(precheck, str) or len(precheck) > 128 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", precheck):
+                raise ConfigError(f"{path.name}: precheck must be a relative command identifier of at most 128 characters")
+        for field in ("automation_id", "acceptance_predicate_ref"):
+            value = plan[field]
+            if not isinstance(value, str) or len(value) > 128 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", value):
+                raise ConfigError(f"{path.name}: {field} must be a non-empty identifier of at most 128 characters")
+        revision = plan["schedule_revision"]
+        if isinstance(revision, bool) or not isinstance(revision, (int, str)):
+            raise ConfigError(f"{path.name}: schedule_revision must be a positive integer or identifier")
+        if isinstance(revision, int):
+            if revision < 1:
+                raise ConfigError(f"{path.name}: schedule_revision must be positive")
+        elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", revision):
+            raise ConfigError(f"{path.name}: schedule_revision must be a positive integer or identifier")
+        grace = plan["grace_minutes"]
+        if isinstance(grace, bool) or not isinstance(grace, int) or not 0 <= grace <= 10080:
+            raise ConfigError(f"{path.name}: grace_minutes must be a non-negative integer no greater than 10080")
+        if not isinstance(plan["timezone"], str) or len(plan["timezone"]) > 128:
+            raise ConfigError(f"{path.name}: timezone must be an installed IANA timezone")
         try:
-            ZoneInfo(str(plan["timezone"]))
+            ZoneInfo(plan["timezone"])
         except (ZoneInfoNotFoundError, ValueError, TypeError):
             raise ConfigError(f"{path.name}: invalid timezone; use an installed IANA timezone") from None
-        rule = str(plan["rrule"]).split(";")
-        if len(str(plan["rrule"])) > 128 or any("=" not in part for part in rule):
+        raw_rule = plan["rrule"]
+        if not isinstance(raw_rule, str) or len(raw_rule) > 128:
             raise ConfigError(f"{path.name}: invalid rrule; supported frequencies are HOURLY and DAILY")
-        parts = dict(part.split("=", 1) for part in rule)
+        rule = raw_rule.split(";")
+        if any(not re.fullmatch(r"[A-Z]+=[0-9A-Z]+", part) for part in rule):
+            raise ConfigError(f"{path.name}: invalid rrule; supported frequencies are HOURLY and DAILY")
+        pairs = [part.split("=", 1) for part in rule]
+        if len({key for key, _ in pairs}) != len(pairs):
+            raise ConfigError(f"{path.name}: invalid rrule; supported frequencies are HOURLY and DAILY")
+        parts = dict(pairs)
         try:
             freq = parts.get("FREQ")
             if freq == "HOURLY":
