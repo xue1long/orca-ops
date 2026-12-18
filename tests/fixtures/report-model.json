@@ -1,0 +1,6 @@
+{
+  "as_of": "2026-12-19T00:00:00Z",
+  "freshness": {"n": 1, "d": 1, "ratio": "100%", "last_success": "2026-12-19T00:00:00Z", "coverage": "1/1", "quality": "fresh"},
+  "metrics": [{"metric_id": "A01", "metric_version": "1.0", "window": "fixture-day", "n": 1, "d": 2, "status": "n/d", "as_of": "2026-12-19T00:00:00Z", "evidence_refs": ["orca-run:fixture-1"], "title": "SENSITIVE_TITLE_SENTINEL"}],
+  "additional_runs": [{"automation_id": "fixture", "evidence_ref": "orca-run:manual-1", "occurrence_kind": "manual", "status": "fired", "output": "SENSITIVE_BODY_SENTINEL"}]
+}

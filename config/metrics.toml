@@ -1,0 +1,12 @@
+[metrics.A01]
+formula = "confirmed_fired_occurrences / N_expected"
+version = "1.0"
+window = "configured UTC interval"
+missing_rule = "unknown; never impute"
+minimum_sample = 1
+
+[metrics.DQ01]
+formula = "successful_required_sources / required_sources"
+version = "1.0"
+window = "latest collection run"
+missing_rule = "missing sources remain in denominator"

@@ -1,0 +1,18 @@
+{
+  "id": "run-001",
+  "automationId": "pilot-001",
+  "runNumber": 1,
+  "scheduledFor": "2026-12-19T09:00:00Z",
+  "startedAt": "2026-12-19T09:00:02Z",
+  "status": "completed",
+  "trigger": "manual",
+  "title": "SENSITIVE_TITLE_SENTINEL",
+  "runContext": {"kind": "local", "repoId": "repo-1", "hostId": "host-1", "secret": "SENSITIVE_CONTEXT_SENTINEL"},
+  "outputSnapshot": {"format": "text", "capturedAt": "2026-12-19T09:01:00Z", "truncated": false, "content": "SENSITIVE_BODY_SENTINEL"},
+  "precheckResult": {"exitCode": 0, "status": "passed", "details": "SENSITIVE_PRECHECK_SENTINEL"},
+  "error": {"code": "NONE", "status": "none", "message": "SENSITIVE_ERROR_SENTINEL"},
+  "usage": {"inputTokens": 10, "provider": "test", "model": "fixture", "providerSessionId": "PRIVATE_SESSION_SENTINEL", "unavailableReason": null, "prompt": "SENSITIVE_PROMPT_SENTINEL"},
+  "providerSessionId": "PRIVATE_PROVIDER_SESSION_SENTINEL",
+  "attribution": {"user": "PRIVATE_ATTRIBUTION_SENTINEL"},
+  "lastAssistantMessage": "SENSITIVE_MESSAGE_SENTINEL"
+}

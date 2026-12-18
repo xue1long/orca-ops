@@ -1,0 +1,81 @@
+"""SQLite ledger; stores projected metadata and references only."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterable
+
+
+def init_db(path: str | Path) -> sqlite3.Connection:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS observations (
+      source_id TEXT PRIMARY KEY, automation_id TEXT NOT NULL, observed_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0, pages_fetched INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS expected_occurrences (
+      occurrence_key TEXT PRIMARY KEY, automation_id TEXT NOT NULL, schedule_revision TEXT NOT NULL,
+      scheduled_at TEXT NOT NULL, due_at TEXT NOT NULL, timezone TEXT NOT NULL,
+      occurrence_kind TEXT NOT NULL, status TEXT NOT NULL, occurred_at TEXT, evidence_ref TEXT,
+      late INTEGER NOT NULL DEFAULT 0, grace_until TEXT, pending INTEGER NOT NULL DEFAULT 0,
+      planned INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS metric_results (
+      result_id TEXT PRIMARY KEY, metric_id TEXT NOT NULL, metric_version TEXT NOT NULL,
+      window TEXT NOT NULL, n INTEGER, d INTEGER, exclusions_json TEXT NOT NULL,
+      status TEXT NOT NULL, as_of TEXT NOT NULL, evidence_refs_json TEXT NOT NULL,
+      revision_reason TEXT, supersedes TEXT
+    );
+    """)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(expected_occurrences)")}
+    for name, definition in (("grace_until", "TEXT"), ("pending", "INTEGER NOT NULL DEFAULT 0"), ("planned", "INTEGER NOT NULL DEFAULT 1")):
+        if name not in columns:
+            db.execute(f"ALTER TABLE expected_occurrences ADD COLUMN {name} {definition}")
+    db.commit()
+    return db
+
+
+def upsert_observations(db: sqlite3.Connection, observations: Iterable[dict[str, Any]], *, truncated: bool = False, pages_fetched: int = 1) -> int:
+    count = 0
+    for item in observations:
+        source_id = str(item["source_id"])
+        db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET observed_at=excluded.observed_at,payload_json=excluded.payload_json,truncated=excluded.truncated,pages_fetched=excluded.pages_fetched",
+                   (source_id, str(item.get("automationId", item["id"])), item["observed_at"], json.dumps(item, separators=(",", ":")), int(truncated), pages_fetched))
+        count += 1
+    db.commit()
+    return count
+
+
+def upsert_occurrences(db: sqlite3.Connection, occurrences: Iterable[dict[str, Any]]) -> int:
+    items = list(occurrences)
+    for item in items:
+        db.execute("INSERT INTO expected_occurrences(occurrence_key,automation_id,schedule_revision,scheduled_at,due_at,timezone,occurrence_kind,status,occurred_at,evidence_ref,late,grace_until,pending,planned) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(occurrence_key) DO UPDATE SET status=excluded.status,occurred_at=excluded.occurred_at,evidence_ref=excluded.evidence_ref,late=excluded.late,grace_until=excluded.grace_until,pending=excluded.pending,planned=excluded.planned",
+                   tuple(item.get(key) for key in ("occurrence_key", "automation_id", "schedule_revision", "scheduled_at", "due_at", "timezone", "occurrence_kind", "status", "occurred_at", "evidence_ref", "late", "grace_until", "pending", "planned")))
+    db.commit()
+    return len(items)
+
+
+def remove_empty_unplanned_rows(db: sqlite3.Connection) -> int:
+    """Remove malformed extras created from non-run automation metadata in early builds."""
+    cursor = db.execute("DELETE FROM expected_occurrences WHERE planned=0 AND occurrence_kind='unknown' AND (evidence_ref IS NULL OR automation_id='unknown')")
+    db.commit()
+    return cursor.rowcount
+
+
+def upsert_metric_results(db: sqlite3.Connection, results: Iterable[dict[str, Any]]) -> int:
+    items = list(results)
+    for item in items:
+        db.execute("INSERT OR REPLACE INTO metric_results VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (item["result_id"], item["metric_id"], item["metric_version"], item["window"], item.get("n"), item.get("d"), json.dumps(item.get("exclusions", [])), item["status"], item["as_of"], json.dumps(item.get("evidence_refs", [])), item.get("revision_reason"), item.get("supersedes")))
+    db.commit()
+    return len(items)
+
+
+def rows(db: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
+    if table not in {"observations", "expected_occurrences", "metric_results"}:
+        raise ValueError("unknown ledger table")
+    return [dict(row) for row in db.execute(f"SELECT * FROM {table}")]

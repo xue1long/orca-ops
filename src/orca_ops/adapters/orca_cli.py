@@ -1,0 +1,145 @@
+"""Safe Orca CLI adapter. Raw payloads stay in memory and are projected immediately."""
+from __future__ import annotations
+
+import json
+import hashlib
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from typing import Any
+
+FIELDS_AUTOMATION: tuple[str, ...] = (
+    "id", "name", "enabled", "schedule", "timezone", "nextRunAt", "lastRunAt",
+    "createdAt", "updatedAt", "status", "triggerType", "scheduleRevision",
+)
+FIELDS_RUN: tuple[str, ...] = (
+    "id", "automationId", "runNumber", "scheduledFor", "startedAt", "dispatchedAt",
+    "createdAt", "launchedAt", "status", "trigger", "workspaceId", "workspaceDisplayName",
+    "sessionKind", "chatSessionId", "terminalSessionId", "terminalPaneKey", "terminalPtyId",
+)
+FIELDS_RUN_CONTEXT = ("kind", "repoId", "hostId")
+FIELDS_STARTED_BY = ("sessionId",)
+FIELDS_OUTPUT_SNAPSHOT = ("format", "capturedAt", "truncated")
+FIELDS_PRECHECK = ("exitCode", "timedOut", "durationMs")
+FIELDS_ERROR = ("code", "type", "status", "name")
+FIELDS_USAGE = (
+    "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
+    "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "estimatedCostSource",
+    "status", "provider", "model", "unavailableReason",
+)
+
+
+def run_orca_json(args: list[str]) -> tuple[int, Any]:
+    allowed = {("automations", "list"), ("automations", "show"), ("automations", "runs")}
+    if len(args) < 2 or tuple(args[:2]) not in allowed:
+        raise ValueError("only orca automations list/show/runs are allowed")
+    if not shutil.which("orca"):
+        raise RuntimeError("orca CLI is not available on PATH")
+    completed = subprocess.run(["orca", *args, "--json"], capture_output=True, text=True, check=False)
+    try:
+        payload = json.loads(completed.stdout) if completed.stdout.strip() else None
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"orca returned invalid JSON (exit {completed.returncode})") from exc
+    return completed.returncode, payload
+
+
+def _result_payload(payload: Any) -> Any:
+    # Orca JSON responses are envelope-wrapped; discard transport metadata here.
+    if isinstance(payload, dict) and "result" in payload and "ok" in payload:
+        if payload.get("ok") is not True:
+            raise RuntimeError("orca command reported an unsuccessful result")
+        return payload["result"]
+    return payload
+
+
+def project_automation(record: dict[str, Any]) -> dict[str, Any]:
+    """Drop everything outside the explicit allowlist; never stringify unknown fields."""
+    return {key: record[key] for key in FIELDS_AUTOMATION if key in record}
+
+
+def _project_nested(record: Any, allowed: tuple[str, ...]) -> dict[str, Any] | None:
+    if not isinstance(record, dict):
+        return None
+    return {key: record[key] for key in allowed if key in record}
+
+
+def project_run(record: dict[str, Any]) -> dict[str, Any]:
+    """Project a run using per-object allowlists; body and arbitrary text never pass through."""
+    projected = {key: record[key] for key in FIELDS_RUN if key in record}
+    for key, allowed in (("runContext", FIELDS_RUN_CONTEXT), ("startedBy", FIELDS_STARTED_BY),
+                         ("outputSnapshot", FIELDS_OUTPUT_SNAPSHOT), ("precheckResult", FIELDS_PRECHECK),
+                         ("error", FIELDS_ERROR), ("usage", FIELDS_USAGE)):
+        if key in record:
+            projected[key] = _project_nested(record[key], allowed)
+    for key in ("providerSessionId", "attribution"):
+        if key in record and record[key] is not None:
+            raw = json.dumps(record[key], sort_keys=True, separators=(",", ":")).encode("utf-8")
+            projected[f"{key}Hash"] = hashlib.sha256(raw).hexdigest()
+    return projected
+
+
+def occurrence_kind_from_trigger(trigger: str) -> str:
+    value = trigger.casefold()
+    if "retry" in value or "resume" in value:
+        return "retry"
+    if "manual" in value or "user" in value:
+        return "manual"
+    if "schedule" in value or "cron" in value or "time" in value:
+        return "scheduled"
+    raise ValueError(f"unrecognized automation trigger: {trigger}")
+
+
+def occurrence_status_from_run(status: str, precheck: dict[str, Any] | None = None) -> str:
+    if precheck is not None:
+        if precheck.get("timedOut") is True:
+            return "skipped_precheck"
+        code = precheck.get("exitCode")
+        if isinstance(code, int) and code != 0:
+            return "skipped_precheck"
+    value = status.casefold()
+    if value == "skipped_precheck":
+        return "skipped_precheck"
+    if value == "completed":
+        return "fired"
+    if value in {"pending", "running"}:
+        return "unknown"
+    return "unknown"
+
+
+def collect_runs(automation_id: str) -> list[dict[str, Any]]:
+    code, payload = run_orca_json(["automations", "runs", "--id", automation_id])
+    if code:
+        raise RuntimeError(f"orca automations runs failed with exit code {code}")
+    payload = _result_payload(payload)
+    truncated = bool(isinstance(payload, dict) and (payload.get("truncated") or payload.get("hasMore") or payload.get("nextCursor")))
+    records = payload if isinstance(payload, list) else payload.get("runs", []) if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        raise RuntimeError("orca automations runs JSON has no runs list")
+    projected = [project_run(record) for record in records if isinstance(record, dict)]
+    for item in projected:
+        item["collection_truncated"] = truncated
+        item["pages_fetched"] = 1
+    return projected
+
+
+def collect_automations() -> list[dict[str, Any]]:
+    code, payload = run_orca_json(["automations", "list"])
+    if code:
+        raise RuntimeError(f"orca automations list failed with exit code {code}")
+    payload = _result_payload(payload)
+    truncated = bool(isinstance(payload, dict) and (payload.get("truncated") or payload.get("hasMore") or payload.get("nextCursor")))
+    records = payload if isinstance(payload, list) else payload.get("automations", payload.get("items", [])) if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        raise RuntimeError("orca automations list JSON has no automation list")
+    observed_at = datetime.now(timezone.utc).isoformat()
+    projected = []
+    for raw in records:
+        if not isinstance(raw, dict):
+            continue
+        item = project_automation(raw)
+        if not item.get("id"):
+            continue
+        item.update(source="orca:automations:list", observed_at=observed_at, source_id=str(item["id"]),
+                    collection_truncated=truncated, pages_fetched=1)
+        projected.append(item)
+    return projected

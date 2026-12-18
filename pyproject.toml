@@ -3,7 +3,13 @@ name = "orca-ops"
 version = "0.1.0"
 description = "ORCA-OPS-ARCH-001 V1.3.1 自我运营与进化体系 · MVP（M0–M3）"
 requires-python = ">=3.11,<3.13"
-dependencies = []
+dependencies = ["tzdata>=2024.1"]
+
+[dependency-groups]
+test = ["pytest>=8,<9"]
+
+[tool.uv]
+default-groups = ["test"]
 
 [project.scripts]
 orca-ops = "orca_ops.cli:main"

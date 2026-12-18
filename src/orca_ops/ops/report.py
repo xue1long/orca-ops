@@ -1,0 +1,31 @@
+"""Read-only Markdown rendering."""
+from __future__ import annotations
+
+from typing import Any
+
+
+def render(report_model: dict[str, Any]) -> str:
+    freshness = report_model.get("freshness", {})
+    ratio = freshness.get("ratio", "N/A")
+    numerator, denominator = freshness.get("n", 0), freshness.get("d", 1)
+    lines = [f"ops_run_freshness | DQ01 {ratio} ({numerator}/{denominator}) | last_success={freshness.get('last_success', 'missing')} | coverage={freshness.get('coverage', '0/1')} | {freshness.get('quality', 'missing')}", "", "# Orca Ops report", "", f"As of: {report_model.get('as_of', 'unknown')}", "", "## Metrics", ""]
+    metrics = report_model.get("metrics", [])
+    if not metrics:
+        lines.append("No metric results available.")
+    for metric in metrics:
+        n, d = metric.get("n"), metric.get("d")
+        ratio = f"{n}/{d}" if n is not None and d else "N/A"
+        lines.extend([f"### {metric['metric_id']}", f"- Window: {metric.get('window', 'unknown')}", f"- n/d: {ratio}", f"- Status: {metric.get('status', 'unknown')}", f"- as_of: {metric.get('as_of', 'unknown')}", f"- Definition version: {metric.get('metric_version', 'unknown')}", f"- Evidence: {', '.join(metric.get('evidence_refs', [])) or 'none'}", ""])
+    lines.extend(["## Occurrence reconciliation", ""])
+    summaries = report_model.get("occurrence_summary", [])
+    if not summaries:
+        lines.append("No occurrence reconciliation available.")
+    for item in summaries:
+        lines.append(f"- {item['automation_id']}: generated={item['generated']}, fired={item['fired']}, skipped_precheck={item['skipped_precheck']}, missed={item['missed']}, pending={item['pending']}, unknown={item['unknown']}")
+    lines.extend(["", "## Plan-external runs", ""])
+    extras = report_model.get("additional_runs", [])
+    if not extras:
+        lines.append("None.")
+    for item in extras:
+        lines.append(f"- {item['automation_id']} run {item.get('evidence_ref', 'unknown')}: kind={item['occurrence_kind']}, status={item['status']}, excluded from scheduled A01")
+    return "\n".join(lines).rstrip() + "\n"
