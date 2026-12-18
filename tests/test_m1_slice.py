@@ -12,6 +12,7 @@ from orca_ops.ops.evaluator import MetricError, evaluate
 from orca_ops.ops.reconciler import build_expected_occurrences
 from orca_ops.ops.report import render
 from orca_ops.storage import init_db, rows, upsert_metric_results, upsert_observations, upsert_occurrences
+from orca_ops.storage import append_collection_attempts
 
 ROOT = Path(__file__).parents[1]
 
@@ -368,7 +369,7 @@ def test_j2_j4_list_failure_is_recorded_and_old_evidence_remains_valid(tmp_path,
     db = init_db(db_path)
     by_id = {item["automation_id"]: item["status"] for item in rows(db, "expected_occurrences")}
     assert by_id == {"a1": "missed", "a2": "unknown"}
-    failures = [json.loads(item["payload_json"]) for item in rows(db, "observations") if json.loads(item["payload_json"]).get("collection_failed")]
+    failures = [item for item in rows(db, "collection_attempts") if item["failed"]]
     assert len(failures) == 2
     db.close()
     assert main(["--config-dir", str(config_dir), "--db", str(db_path), "doctor", "--json"]) == 0
@@ -389,6 +390,73 @@ def test_j2_invalid_config_does_not_create_ledger(tmp_path, monkeypatch):
     monkeypatch.setattr("orca_ops.cli.collect_automations", lambda: (_ for _ in ()).throw(RuntimeError("unused")))
     assert main(["--config-dir", str(config_dir), "--db", str(db), "collect"]) != 0
     assert not db.exists()
+
+
+@pytest.mark.parametrize("sample", ["inf", "nan"])
+def test_minimum_sample_rejects_non_finite_without_echo_or_ledger(tmp_path, capsys, sample):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("metrics.toml").write_text(
+        '[metrics.A01]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="unknown"\n' +
+        f"minimum_sample={sample}\n", encoding="utf-8")
+    db = tmp_path / "ledger.sqlite"
+    assert main(["--config-dir", str(config_dir), "--db", str(db), "evaluate", "--window", "2026-12-19 UTC"]) != 0
+    output = capsys.readouterr()
+    assert "finite number" in output.out + output.err
+    assert sample not in output.out + output.err
+    assert not db.exists()
+
+
+def test_runs_failure_appends_attempt_without_erasing_complete_evidence(tmp_path, capsys, monkeypatch):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("plans.toml").write_text(
+        '[[plan]]\nautomation_id="a1"\nschedule_revision=1\ntimezone="UTC"\n' +
+        'rrule="FREQ=HOURLY;BYMINUTE=0"\ngrace_minutes=5\nacceptance_predicate_ref="test"\n',
+        encoding="utf-8")
+    config_dir.joinpath("metrics.toml").write_text('[metrics.A01]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="unknown"\n', encoding="utf-8")
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    append_collection_attempts(db, [{"attempt_id": "complete-1", "automation_id": "a1", "observed_at": "2020-01-01T09:06:00Z", "complete": True, "truncated": False, "failed": False}])
+    upsert_observations(db, [{"id": "run-1", "automationId": "a1", "source_id": "run:run-1", "observed_at": "2020-01-01T09:06:00Z", "runNumber": 1}])
+    db.close()
+    monkeypatch.setattr("orca_ops.cli.collect_automations", lambda: [{"id": "a1", "automationId": "a1"}])
+    monkeypatch.setattr("orca_ops.cli.collect_runs", lambda _aid: (_ for _ in ()).throw(RuntimeError("failed")))
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "collect", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["collection_failures"] == 1
+    db = init_db(db_path)
+    attempt_rows = rows(db, "collection_attempts")
+    assert len(attempt_rows) == 2
+    assert any(item["complete"] == 1 and item["failed"] == 0 and item["observed_at"] == "2020-01-01T09:06:00Z" for item in attempt_rows)
+    assert any(item["failed"] == 1 and item["truncated"] == 1 for item in attempt_rows)
+    assert rows(db, "observations")[0]["source_id"] == "run:run-1"
+    db.close()
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "reconcile", "--start", "2020-01-01T09:00:00Z", "--end", "2020-01-01T10:00:00Z", "--json"]) == 0
+    capsys.readouterr()
+    db = init_db(db_path)
+    occurrence = rows(db, "expected_occurrences")[0]
+    assert occurrence["status"] == "missed"
+    assert occurrence["completeness_observed_at"] == "2020-01-01T09:06:00Z"
+    db.close()
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "doctor", "--json"]) == 0
+    doctor = json.loads(capsys.readouterr().out)
+    assert doctor["coverage"]["collection_failures"] == 1
+    assert doctor["coverage"]["collection_failure_automation_ids"] == ["a1"]
+    assert doctor["coverage"]["latest_attempts"][0]["failed"] is True
+    assert main(["--config-dir", str(config_dir), "--db", str(db_path), "report", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["model"]["collection"]["collection_failures"] == 1
+    assert report["model"]["collection"]["collection_failure_automation_ids"] == ["a1"]
+    assert report["model"]["collection"]["latest_attempts"][0]["failed"] is True
+
+
+def test_recollecting_same_run_is_idempotent(tmp_path):
+    db = init_db(tmp_path / "ledger.sqlite")
+    item = {"id": "r1", "automationId": "a1", "source_id": "run:r1", "observed_at": "2026-12-19T10:00:00Z", "runNumber": 1}
+    upsert_observations(db, [item])
+    upsert_observations(db, [{**item, "observed_at": "2026-12-19T11:00:00Z"}])
+    stored = rows(db, "observations")
+    assert len(stored) == 1 and stored[0]["source_id"] == "run:r1"
 
 
 def test_h2_root_version_is_validated_before_ledger(tmp_path, capsys):

@@ -26,6 +26,9 @@ def render(report_model: dict[str, Any]) -> str:
             lines.append(f"Parse failure automation IDs: {', '.join(collection['parse_failure_automation_ids'])}")
         if collection.get("collection_failure_automation_ids"):
             lines.append(f"Collection failure automation IDs: {', '.join(collection['collection_failure_automation_ids'])}")
+        for attempt in collection.get("latest_attempts", []):
+            state = "failed" if attempt.get("failed") else "truncated" if attempt.get("truncated") else "complete"
+            lines.append(f"Latest collection attempt {attempt.get('automation_id')}: {state} at {attempt.get('observed_at')}")
         if collection.get("truncated"):
             lines.append("WARNING: collection is truncated; metrics may be incomplete.")
         lines.append("")

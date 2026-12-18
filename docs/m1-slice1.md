@@ -105,6 +105,16 @@ SQLite 字段与哨兵扫描：observations.payload_json 未发现正文键或�
 
 `plans.toml` 在创建或打开可写台账前加载并语义校验。根字段仅为可选 `version` 和 `plan`；每项必填字段为 `automation_id`、`schedule_revision`、`timezone`、`rrule`、`grace_minutes`、`acceptance_predicate_ref`，可选字段为 `workspace_mode`、`precheck`。`version` 为数字点分版本；两个标识字段为 1–128 字符受限标识；`schedule_revision` 为正整数或 1–128 字符受限标识；`grace_minutes` 为 0–10080 整数；`timezone` 为已安装 IANA 时区；`rrule` 为至多 128 字符且无重复键的支持形式（HOURLY 可含 BYMINUTE 0–59；DAILY 必含 BYHOUR 0–23、可含 BYMINUTE 0–59）；`workspace_mode` 仅可为 `existing`；`precheck` 为至多 128 字符的相对命令标识。
 
-`metrics.toml` 的每个 `[metrics.<id>]` 必须包含 `formula`、`version`、`window`、`missing_rule`，允许的完整字段清单为：`formula`、`version`、`definition`、`source_fields`、`evidence_index`、`inclusion_rule`、`window`、`timezone`、`missing_rule`、`minimum_sample`、`threshold`、`owner`。上述文本字段（formula/version/definition/evidence_index/inclusion_rule/window/timezone/missing_rule/threshold/owner）必须是 1–2048 字符的可打印文本且不含控制字符；`source_fields` 必须是 1–128 个元素的数组，每项为 1–256 字符可打印文本；`minimum_sample` 若提供必须是大于等于 1 的数值，布尔值不算数值。未知字段拒绝。所有校验错误只给出文件名、字段和约束，不回显值。配置校验在任何可写数据库打开前执行；配置错误不创建台账。
+`metrics.toml` 的每个 `[metrics.<id>]` 必须包含 `formula`、`version`、`window`、`missing_rule`，允许的完整字段清单为：`formula`、`version`、`definition`、`source_fields`、`evidence_index`、`inclusion_rule`、`window`、`timezone`、`missing_rule`、`minimum_sample`、`threshold`、`owner`。上述文本字段（formula/version/definition/evidence_index/inclusion_rule/window/timezone/missing_rule/threshold/owner）必须是 1–2048 字符的可打印文本且不含控制字符；`source_fields` 必须是 1–128 个元素的数组，每项为 1–256 字符可打印文本；`minimum_sample` 若提供必须是有限且大于等于 1 的数值，拒绝 `inf` / `nan`，布尔值不算数值。未知字段拒绝。所有校验错误只给出文件名、字段和约束，不回显值。配置校验在任何可写数据库打开前执行；配置错误不创建台账。
+
+采集尝试与 run 观测分开存储：`collection_attempts` 追加记录每一次 automation 的采集结果（automation ID、时间、完整性、截断与失败状态）；`observations` 以 `run:<run-id>` 幂等保存 run 观测。同一 run 重采只更新该 run 的观测，不增加重复行；任何新的采集尝试都不覆盖已有尝试或 run 观测。reconcile 使用 automation 的全部历史尝试判定槽位；doctor/report 的当前采集状态按每 automation 最新尝试展示，失败计数与 ID 汇总保留历史失败。记录会增长，保留策略待定；删除或压缩须按基线 §3.3 第 7 条由用户批准。
+
+## 片 2 待办
+
+1. `minimum_sample` 的 `inf` / `nan` 有限性校验已在本轮修复并有回归测试。
+2. printable 正则目前排除 ASCII 控制符，尚未覆盖 bidi、零宽等 Unicode 格式符；片 2 明确字符口径并增加样例。
+3. F12 缺少 `end` 边界样例：用例钉住 `instant == end` 是否应排除。
+4. allowlist 目前只限制字段名；automation `name`、run `workspaceDisplayName` 等外部自由文本没有字符/长度校验并会进入 observation JSON；片 2 决定保留策略并增加输入边界测试。
+5. allowlist 逐子对象穷举的变异检验尚未执行。
 
 槽位没有到期后逐槽采集观测时，缺省状态为 `unknown`。完整采集足以证明其观测时刻不存在该运行；截断采集永远不能证明缺失。旧的 automation 级完整性开关已删除。

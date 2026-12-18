@@ -5,6 +5,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +17,7 @@ from .config import ConfigError, load_metrics, load_plans
 from .ops.evaluator import MetricError, evaluate, window_bounds
 from .ops.reconciler import build_expected_occurrences
 from .ops.report import render
-from .storage import init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
+from .storage import append_collection_attempts, init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
 
 
 def _readonly_db(path: Path) -> sqlite3.Connection | None:
@@ -32,17 +33,19 @@ def _freshness(db: sqlite3.Connection | None) -> dict[str, Any]:
     if db is None:
         return {"n": 0, "d": required, "ratio": "N/A", "last_success": "missing", "coverage": "0/1", "quality": "missing", "observation_parse_failures": 0, "parse_failure_automation_ids": [], "collection_failures": 0, "collection_failure_automation_ids": []}
     observations = rows(db, "observations")
-    count = len(observations)
-    latest = _latest_collections(observations)
-    last_success = max((item["observed_at"] for item in latest.values()), default=None)
+    attempts = rows(db, "collection_attempts")
+    latest = _latest_attempts(attempts) if attempts else _latest_collections(observations)
+    count = len(latest) if attempts else len(observations)
+    last_success = max((str(item["observed_at"]) for item in attempts if not item["failed"]), default=None) if attempts else max((item["observed_at"] for item in latest.values()), default=None)
     truncated = any(item["truncated"] for item in latest.values())
     pages_fetched = sum(item["pages_fetched"] for item in latest.values())
     state = "truncated" if truncated else ("fresh" if count else "missing")
     failures = _parse_failure_summary(observations)
     return {"n": int(count > 0), "d": required, "ratio": "100%" if count else "N/A",
             "last_success": last_success or "missing", "coverage": f"{int(count > 0)}/1", "quality": state,
-            "truncated": truncated, "pages_fetched": pages_fetched, **failures,
-            **_collection_failure_summary(observations)}
+            "truncated": truncated, "pages_fetched": pages_fetched,
+            "latest_attempts": _attempt_view(attempts) if attempts else [], **failures,
+            **_collection_failure_summary(observations, attempts)}
 
 
 def _parse_failure_summary(observations: list[dict[str, Any]]) -> dict[str, Any]:
@@ -57,7 +60,11 @@ def _parse_failure_summary(observations: list[dict[str, Any]]) -> dict[str, Any]
     return {"observation_parse_failures": count, "parse_failure_automation_ids": sorted(failed_ids)}
 
 
-def _collection_failure_summary(observations: list[dict[str, Any]]) -> dict[str, Any]:
+def _collection_failure_summary(observations: list[dict[str, Any]], attempts: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if attempts:
+        failed = [item for item in attempts if item.get("failed")]
+        return {"collection_failures": len(failed),
+                "collection_failure_automation_ids": sorted({str(item["automation_id"]) for item in failed})}
     failed_ids = set()
     count = 0
     for item in observations:
@@ -69,6 +76,22 @@ def _collection_failure_summary(observations: list[dict[str, Any]]) -> dict[str,
             count += 1
             failed_ids.add(str(item.get("automation_id", "unknown")))
     return {"collection_failures": count, "collection_failure_automation_ids": sorted(failed_ids)}
+
+
+def _latest_attempts(attempts: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for item in attempts:
+        aid, stamp = str(item["automation_id"]), str(item["observed_at"])
+        prior = latest.get(aid)
+        if prior is None or stamp > str(prior["observed_at"]):
+            latest[aid] = {"automation_id": aid, "observed_at": stamp,
+                           "complete": bool(item["complete"]), "truncated": bool(item["truncated"]),
+                           "pages_fetched": int(item["pages_fetched"] or 0), "failed": bool(item["failed"])}
+    return latest
+
+
+def _attempt_view(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(_latest_attempts(attempts).values(), key=lambda item: item["automation_id"])
 
 
 def _latest_collections(observations: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -118,7 +141,11 @@ def _project_report_model(raw: dict[str, Any]) -> dict[str, Any]:
             "occurrence_summary": [{key: item[key] for key in ("automation_id", "generated", "fired", "skipped_precheck", "missed", "pending", "unknown") if key in item} for item in raw.get("occurrence_summary", []) if isinstance(item, dict)],
             "additional_runs": [{key: item[key] for key in ("automation_id", "evidence_ref", "occurrence_kind", "status") if key in item} for item in raw.get("additional_runs", []) if isinstance(item, dict)]}
     if "collection" in raw:
-        model["collection"] = {key: raw["collection"][key] for key in ("pages_fetched", "truncated", "complete", "observation_parse_failures", "parse_failure_automation_ids", "collection_failures", "collection_failure_automation_ids") if key in raw["collection"]}
+        collection_fields = ("pages_fetched", "truncated", "complete", "observation_parse_failures", "parse_failure_automation_ids", "collection_failures", "collection_failure_automation_ids")
+        model["collection"] = {key: raw["collection"][key] for key in collection_fields if key in raw["collection"]}
+        if "latest_attempts" in raw["collection"]:
+            model["collection"]["latest_attempts"] = [{key: item[key] for key in ("automation_id", "observed_at", "complete", "truncated", "failed", "pages_fetched") if key in item}
+                                                        for item in raw["collection"]["latest_attempts"] if isinstance(item, dict)]
     if "completeness_evidence" in raw:
         model["completeness_evidence"] = [{key: item[key] for key in ("automation_id", "scheduled_at", "status", "completeness_observed_at", "completeness_truncated") if key in item} for item in raw["completeness_evidence"] if isinstance(item, dict)]
     return model
@@ -145,28 +172,33 @@ def main(argv: list[str] | None = None) -> int:
             except RuntimeError:
                 selected = [plan for plan in plans if not args.automation_id or plan["automation_id"] in args.automation_id]
                 failed_at = datetime.now(timezone.utc).isoformat()
-                projected = [{"id": plan["automation_id"], "automationId": plan["automation_id"],
-                    "source_id": f"collection-failure:{plan['automation_id']}:{failed_at}",
-                    "observed_at": failed_at, "collection_failed": True, "collection_truncated": True}
+                attempts = [{"attempt_id": str(uuid.uuid4()), "automation_id": plan["automation_id"],
+                    "observed_at": failed_at, "complete": False, "truncated": True, "failed": True}
                     for plan in selected]
                 db = init_db(args.db)
-                written = upsert_observations(db, projected, truncated=True)
+                written = append_collection_attempts(db, attempts)
                 db.close()
-                _emit({"observations_upserted": written, "collection_failures": len(projected),
-                       "collection_failure_automation_ids": sorted(item["id"] for item in projected),
+                _emit({"observations_upserted": 0, "collection_attempts_appended": written, "collection_failures": len(attempts),
+                       "collection_failure_automation_ids": sorted(item["automation_id"] for item in attempts),
                        "status": "partial"}, args.json)
                 return 2
             if args.automation_id:
                 projected = [item for item in projected if str(item["id"]) in args.automation_id]
+            attempts = []
             for automation in list(projected):
+                attempted_at = datetime.now(timezone.utc).isoformat()
                 try:
                     collected_runs = collect_runs(str(automation["id"]))
                 except RuntimeError:
-                    automation["collection_failed"] = True
-                    automation["collection_truncated"] = True
+                    attempts.append({"attempt_id": str(uuid.uuid4()), "automation_id": str(automation["id"]),
+                        "observed_at": attempted_at, "complete": False, "truncated": True, "failed": True})
                     continue
                 automation["collection_truncated"] = bool(automation.get("collection_truncated") or collected_runs.truncated)
                 automation["pages_fetched"] = max(int(automation.get("pages_fetched", 1)), collected_runs.pages_fetched)
+                attempts.append({"attempt_id": str(uuid.uuid4()), "automation_id": str(automation["id"]),
+                    "observed_at": attempted_at, "complete": not automation["collection_truncated"],
+                    "truncated": automation["collection_truncated"], "failed": False,
+                    "pages_fetched": automation["pages_fetched"]})
                 for run in collected_runs:
                     run["collection_truncated"] = bool(automation["collection_truncated"] or run.get("collection_truncated"))
                     run["pages_fetched"] = automation["pages_fetched"]
@@ -178,13 +210,13 @@ def main(argv: list[str] | None = None) -> int:
                     run["observed_at"] = datetime.now(timezone.utc).isoformat()
                     projected.append(run)
             db = init_db(args.db)
-            written = upsert_observations(db, projected,
-                truncated=any(item.get("collection_truncated", False) for item in projected),
-                pages_fetched=max((int(item.get("pages_fetched", 1)) for item in projected), default=0))
+            run_observations = [item for item in projected if item.get("source_id", "").startswith("run:")]
+            written = upsert_observations(db, run_observations)
+            append_collection_attempts(db, attempts)
             db.close()
-            failures = sum(bool(item.get("collection_failed")) for item in projected)
-            _emit({"observations_upserted": written, "collection_failures": failures,
-                   "collection_failure_automation_ids": sorted(str(item["id"]) for item in projected if item.get("collection_failed")),
+            failures = sum(bool(item.get("failed")) for item in attempts)
+            _emit({"observations_upserted": written, "collection_attempts_appended": len(attempts), "collection_failures": failures,
+                   "collection_failure_automation_ids": sorted(str(item["automation_id"]) for item in attempts if item.get("failed")),
                    "status": "partial" if failures else "ok"}, args.json)
             return 2 if failures else 0
         if args.command == "reconcile":
@@ -194,19 +226,22 @@ def main(argv: list[str] | None = None) -> int:
             observed = []
             collection_observations = []
             observation_rows = rows(db, "observations")
+            attempt_rows = rows(db, "collection_attempts")
             for item in observation_rows:
                 try:
                     payload = json.loads(item["payload_json"])
                     observed.append(payload)
                     automation_id = str(item.get("automation_id", payload.get("automationId", payload.get("id", "unknown"))))
-                    collection_observations.append({"automation_id": automation_id,
-                        "observed_at": str(item.get("observed_at", "")),
-                        # Database column is authoritative; payload is compatibility-only.
-                        "truncated": bool(item.get("truncated"))})
+                    if not str(item.get("source_id", "")).startswith("run:"):
+                        collection_observations.append({"automation_id": automation_id,
+                            "observed_at": str(item.get("observed_at", "")),
+                            # Database column is authoritative; payload is compatibility-only.
+                            "truncated": bool(item.get("truncated"))})
                 except json.JSONDecodeError:
                     collection_observations.append({"automation_id": str(item.get("automation_id", "unknown")),
                         "observed_at": str(item.get("observed_at", "")), "truncated": True,
                         "parse_failed": True})
+            collection_observations.extend({"automation_id": item["automation_id"], "observed_at": item["observed_at"], "truncated": bool(item["truncated"])} for item in attempt_rows)
             occ = build_expected_occurrences(plans, (start, end), observed, collection_observations=collection_observations)
             remove_empty_unplanned_rows(db)
             written = upsert_occurrences(db, occ)
@@ -298,11 +333,13 @@ def _collection_summary(db: sqlite3.Connection | None) -> dict[str, Any]:
     if db is None:
         return {"pages_fetched": 0, "truncated": False, "complete": False}
     observations = rows(db, "observations")
-    latest = _latest_collections(observations)
+    attempts = rows(db, "collection_attempts")
+    latest = _latest_attempts(attempts) if attempts else _latest_collections(observations)
     pages = sum(item["pages_fetched"] for item in latest.values())
     truncated = any(item["truncated"] for item in latest.values())
-    return {"pages_fetched": pages, "truncated": truncated, "complete": bool(observations) and not truncated,
-            **_parse_failure_summary(observations), **_collection_failure_summary(observations)}
+    return {"pages_fetched": pages, "truncated": truncated, "complete": bool(latest) and not truncated,
+            "latest_attempts": _attempt_view(attempts) if attempts else [],
+            **_parse_failure_summary(observations), **_collection_failure_summary(observations, attempts)}
 
 
 if __name__ == "__main__":

@@ -17,6 +17,11 @@ def init_db(path: str | Path) -> sqlite3.Connection:
       source_id TEXT PRIMARY KEY, automation_id TEXT NOT NULL, observed_at TEXT NOT NULL,
       payload_json TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0, pages_fetched INTEGER NOT NULL DEFAULT 1
     );
+    CREATE TABLE IF NOT EXISTS collection_attempts (
+      attempt_id TEXT PRIMARY KEY, automation_id TEXT NOT NULL, observed_at TEXT NOT NULL,
+      complete INTEGER NOT NULL, truncated INTEGER NOT NULL, failed INTEGER NOT NULL,
+      pages_fetched INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS expected_occurrences (
       occurrence_key TEXT PRIMARY KEY, automation_id TEXT NOT NULL, schedule_revision TEXT NOT NULL,
       scheduled_at TEXT NOT NULL, due_at TEXT NOT NULL, timezone TEXT NOT NULL,
@@ -53,6 +58,18 @@ def upsert_observations(db: sqlite3.Connection, observations: Iterable[dict[str,
     return count
 
 
+def append_collection_attempts(db: sqlite3.Connection, attempts: Iterable[dict[str, Any]]) -> int:
+    """Append one immutable diagnostic row for each collection attempt."""
+    items = list(attempts)
+    for item in items:
+        db.execute("INSERT INTO collection_attempts VALUES(?,?,?,?,?,?,?)",
+                   (str(item["attempt_id"]), str(item["automation_id"]), item["observed_at"],
+                    int(bool(item.get("complete"))), int(bool(item.get("truncated"))),
+                    int(bool(item.get("failed"))), int(item.get("pages_fetched", 0))))
+    db.commit()
+    return len(items)
+
+
 def upsert_occurrences(db: sqlite3.Connection, occurrences: Iterable[dict[str, Any]]) -> int:
     items = list(occurrences)
     for item in items:
@@ -79,6 +96,6 @@ def upsert_metric_results(db: sqlite3.Connection, results: Iterable[dict[str, An
 
 
 def rows(db: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
-    if table not in {"observations", "expected_occurrences", "metric_results"}:
+    if table not in {"observations", "collection_attempts", "expected_occurrences", "metric_results"}:
         raise ValueError("unknown ledger table")
     return [dict(row) for row in db.execute(f"SELECT * FROM {table}")]

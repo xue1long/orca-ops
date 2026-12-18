@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import tomllib
 import re
+import math
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -54,8 +55,9 @@ def load_metrics(path: str | Path) -> dict[str, dict[str, Any]]:
                 raise ConfigError(f"{path.name}: {field} must be a list of printable identifiers")
         if "minimum_sample" in definition:
             value = definition["minimum_sample"]
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 1:
-                raise ConfigError(f"{path.name}: minimum_sample must be a number greater than or equal to 1")
+            if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                    not math.isfinite(value) or value < 1):
+                raise ConfigError(f"{path.name}: minimum_sample must be a finite number greater than or equal to 1")
     return metrics
 
 
