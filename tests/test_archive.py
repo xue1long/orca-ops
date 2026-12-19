@@ -194,6 +194,30 @@ def test_orphan_recovery_rejects_tampered_config_records(tmp_path):
     assert len(rows(init_db(db_path), "observations")) == 1
 
 
+def test_orphan_recovery_rejects_tampered_manifest_config_hashes(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    db = sqlite3.connect(db_path)
+    db.execute("CREATE TRIGGER stop_archive_delete BEFORE DELETE ON observations BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+    db.commit()
+    db.close()
+    config = _config(tmp_path)
+    archive = tmp_path / "archive"
+    with pytest.raises(sqlite3.IntegrityError):
+        archive_eligible(db_path, config, archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    manifest_path = archive / "manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["shards"][0]["config_hashes"]["metrics.toml"] = "wrong"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    db = sqlite3.connect(db_path)
+    db.execute("DROP TRIGGER stop_archive_delete")
+    db.commit()
+    db.close()
+    with pytest.raises(ArchiveError, match="manifest entry"):
+        archive_eligible(db_path, config, archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert len(rows(init_db(db_path), "observations")) == 1
+
+
 def test_concurrent_archives_serialize_manifest_and_deletion(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     _seed(db_path)
@@ -323,3 +347,25 @@ def test_archive_validates_ledger_file_acl_before_sqlite_access(tmp_path, monkey
     archive_eligible(db_path, _config(tmp_path), tmp_path / "archive",
                       as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
     assert db_path in seen
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows file DACL integration")
+def test_broad_ledger_file_dacl_stops_before_sqlite_connect(tmp_path, monkeypatch):
+    import orca_ops.archive as archive_module
+
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    original = archive_module._validate_windows_acl
+    reached = []
+
+    def reject_ledger(path, **kwargs):
+        if Path(path) == db_path:
+            reached.append(Path(path))
+            raise ArchiveError("SQLite ledger file ACL rejected")
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(archive_module, "_validate_windows_acl", reject_ledger)
+    with pytest.raises(ArchiveError, match="SQLite ledger file ACL"):
+        archive_eligible(db_path, _config(tmp_path), tmp_path / "archive",
+                         as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert reached == [db_path]

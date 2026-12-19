@@ -412,16 +412,21 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
             digest = hashlib.sha256(gzip.decompress(destination.read_bytes())).hexdigest()
             prior_entry = next((item for item in prior_shards if item.get("utc_day") == day), None)
             compressed_digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+            record_types = sorted({item["table"] for item in records})
+            config_hashes = {item["name"]: item["sha256"] for item in config_records}
             if prior_entry is not None and (prior_entry.get("shard") != name or prior_entry.get("sha256") != digest or
                                             prior_entry.get("compressed_sha256") != compressed_digest or
                                             prior_entry.get("row_count") != len(records) or
-                                            prior_entry.get("source_commit") != existing["source_commit"]):
+                                            prior_entry.get("source_commit") != existing["source_commit"] or
+                                            prior_entry.get("contract_version") != CONTRACT_VERSION or
+                                            prior_entry.get("record_types") != record_types or
+                                            prior_entry.get("config_hashes") != config_hashes):
                 raise ArchiveError("manifest entry does not match retained shard; hot rows retained")
             marker_rows.append({"shard": name, "contract_version": CONTRACT_VERSION, "utc_day": day,
                                 "source_commit": existing.get("source_commit", commit), "sha256": digest,
                                 "compressed_sha256": compressed_digest,
-                                "row_count": len(records), "record_types": sorted({item["table"] for item in records}),
-                                "config_hashes": {item["name"]: item["sha256"] for item in config_records}})
+                                "row_count": len(records), "record_types": record_types,
+                                "config_hashes": config_hashes})
             shard_results.append({"shard": name, "sha256": digest, "rows": len(records)})
             continue
         fd, temp_name = tempfile.mkstemp(prefix=f".{day}.", suffix=".tmp", dir=archive_dir)
