@@ -204,6 +204,17 @@ def _reject_reparse(path: Path) -> None:
         raise ArchiveError("could not validate archive path") from None
 
 
+def _reject_reparse_if_present(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise ArchiveError("could not validate archive path") from None
+    _reject_reparse(path)
+    return True
+
+
 def _validate_directory(path: Path, root: Path) -> Path:
     resolved_root = root.resolve(strict=True)
     resolved = path.resolve(strict=True)
@@ -246,8 +257,7 @@ def _write_manifest_atomic(directory: Path, manifest_path: Path, data: bytes) ->
     if canonical != directory.resolve(strict=True):
         raise ArchiveError("archive directory changed during manifest publication")
     _validate_directory(canonical, canonical.parent)
-    if manifest_path.exists():
-        _reject_reparse(manifest_path)
+    if _reject_reparse_if_present(manifest_path):
         if os.name == "nt":
             _validate_windows_acl(manifest_path, kind="archive manifest file")
     fd, name = tempfile.mkstemp(prefix=".manifest-v1.", suffix=".tmp", dir=canonical)
@@ -265,8 +275,7 @@ def _write_manifest_atomic(directory: Path, manifest_path: Path, data: bytes) ->
             os.fsync(stream.fileno())
         if _canonical_directory(canonical, allow_missing=False) != canonical:
             raise ArchiveError("archive directory changed during manifest publication")
-        if manifest_path.exists():
-            _reject_reparse(manifest_path)
+        _reject_reparse_if_present(manifest_path)
         os.replace(temporary, manifest_path)
     finally:
         if fd_open:
@@ -432,8 +441,7 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
     commit = _git_commit()
     manifest_path = archive_dir / "manifest-v1.json"
     prior_shards = []
-    if manifest_path.exists():
-        _reject_reparse(manifest_path)
+    if _reject_reparse_if_present(manifest_path):
         if os.name == "nt":
             _validate_windows_acl(manifest_path, kind="archive manifest file")
         try:

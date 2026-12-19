@@ -445,6 +445,24 @@ def test_manifest_symlink_is_rejected_without_touching_target(tmp_path):
     assert len(rows(init_db(db_path), "observations")) == 1
 
 
+def test_dangling_manifest_symlink_is_rejected_without_creating_target(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    outside = tmp_path / "outside-not-created.json"
+    manifest = archive / "manifest-v1.json"
+    try:
+        manifest.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    with pytest.raises(ArchiveError, match="symlink or reparse"):
+        archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert manifest.is_symlink()
+    assert not outside.exists()
+    assert len(rows(init_db(db_path), "observations")) == 1
+
+
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Windows file DACL integration")
 def test_broad_ledger_file_dacl_stops_before_sqlite_connect(tmp_path, monkeypatch):
     import orca_ops.archive as archive_module
