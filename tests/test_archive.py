@@ -227,6 +227,88 @@ def test_report_projection_omits_unapproved_text_and_marks_missing(tmp_path, cap
     assert "partial_missing_data" in output
 
 
+@pytest.mark.parametrize(("day_read", "delivery_complete", "expected"), [
+    (True, True, "PASS"),
+    (False, True, "FAIL"),
+    (True, False, "FAIL"),
+    (None, True, "NOT_RUN"),
+    (True, None, "NOT_RUN"),
+    (1, True, "NOT_RUN"),
+    (True, 1, "NOT_RUN"),
+    ("omit", True, "NOT_RUN"),
+    (True, "omit", "NOT_RUN"),
+])
+def test_t02_delivery_fields_survive_cli_archive_and_versioned_replay(
+        tmp_path, capsys, day_read, delivery_complete, expected):
+    from orca_ops.adapters.orca_cli import project_run
+
+    data_root = tmp_path / "orca-ops"
+    db_path = data_root / "data" / "ledger.sqlite"
+    db_path.parent.mkdir(parents=True)
+    db = init_db(db_path)
+    raw_run = {
+        "id": "t02-delivery-run", "automationId": "a87c384f-8137-4c31-bac7-71e76963b2de",
+        "scheduledFor": "2020-01-02T01:00:00Z", "startedAt": "2020-01-02T01:01:00Z",
+        "status": "completed", "trigger": "scheduled",
+        "outputSnapshot": {"truncated": False, "dayDataRead": day_read,
+                            "deliveryComplete": delivery_complete,
+                            "content": "FREE_TEXT_SENTINEL"},
+    }
+    if day_read == "omit":
+        raw_run["outputSnapshot"].pop("dayDataRead")
+    if delivery_complete == "omit":
+        raw_run["outputSnapshot"].pop("deliveryComplete")
+    projected_run = project_run(raw_run)
+    upsert_observations(db, [{**projected_run, "source_id": "run:t02-delivery-run",
+                              "observed_at": "2020-01-02T01:01:00Z"}])
+    db.execute("INSERT INTO collection_attempts VALUES(?,?,?,?,?,?,?)",
+               ("prior-day", "a1", "2020-01-01T12:00:00Z", 1, 0, 0, 1))
+    db.commit()
+    db.close()
+
+    assert main(["--config-dir", str(ROOT / "config"), "archive", "--data-root", str(data_root), "--json"]) == 0
+    capsys.readouterr()
+    archived = gzip.decompress((data_root / "data" / "archive" / "2020-01-02.jsonl.gz").read_bytes()).decode()
+    assert "FREE_TEXT_SENTINEL" not in archived
+    row = next(record["value"] for record in json.loads(archived)["records"]
+               if record.get("kind") == "row" and record.get("table") == "observations")
+    archived_payload = json.loads(row["payload_json"])
+    for field, value in (("dayDataRead", day_read), ("deliveryComplete", delivery_complete)):
+        if value == "omit" or value is None or type(value) is not bool:
+            assert field not in archived_payload.get("outputSnapshot", {})
+        else:
+            assert archived_payload["outputSnapshot"][field] is value
+
+    # The normal prose-rich metric config is intentionally archived as partial.
+    # Make this synthetic replay fixture complete, as the existing replay fixtures do.
+    manifest_path = data_root / "data" / "archive" / "manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in manifest["shards"]:
+        shard_path = data_root / "data" / "archive" / entry["shard"]
+        document = json.loads(gzip.decompress(shard_path.read_bytes()))
+        document["missing_dependencies"] = []
+        for record in document["records"]:
+            if record["kind"] == "config":
+                record["missing_dependencies"] = []
+        raw_shard = (json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        compressed_shard = gzip.compress(raw_shard, mtime=0)
+        shard_path.write_bytes(compressed_shard)
+        entry.update({"sha256": hashlib.sha256(raw_shard).hexdigest(),
+                      "compressed_sha256": hashlib.sha256(compressed_shard).hexdigest(),
+                      "missing_dependencies": [], "input_completeness": "complete"})
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert main(["--config-dir", str(ROOT / "config"), "replay", "--data-root", str(data_root),
+                 "--start", "2020-01-01T16:00:00Z", "--end", "2020-01-02T16:00:00Z",
+                 "--current-version", "--metric", "A04", "--window", "2020-01-02 Asia/Shanghai", "--json"]) == 0
+    replayed = json.loads(capsys.readouterr().out)
+    run_checks = {check["check_id"]: check["result"] for check in replayed["metric"]["checks"]
+                  if check["evidence_refs"] == ["orca-run:t02-delivery-run"]}
+    assert run_checks["day-data-read"] == ("NOT_RUN" if day_read == "omit" or day_read is None or type(day_read) is not bool else "PASS" if day_read else "FAIL")
+    assert run_checks["delivery-complete"] == ("NOT_RUN" if delivery_complete == "omit" or delivery_complete is None or type(delivery_complete) is not bool else "PASS" if delivery_complete else "FAIL")
+    assert (run_checks["day-data-read"] == "PASS" and run_checks["delivery-complete"] == "PASS") is (expected == "PASS")
+
+
 def test_timezone_values_require_supported_zoneinfo(tmp_path):
     from orca_ops.archive import _safe_projected_value
     from orca_ops.cli import _project_report_model

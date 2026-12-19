@@ -34,7 +34,7 @@ NULLABLE_TABLE_FIELDS = {
 }
 TIME_FIELDS = {"collection_attempts": "observed_at", "observations": "observed_at", "expected_occurrences": "scheduled_at", "metric_results": "as_of"}
 TOP_LEVEL_FIELDS = set(FIELDS_AUTOMATION) | set(FIELDS_RUN) | {"source_id", "observed_at", "collection_truncated", "pages_fetched", "nameTruncated", "workspaceDisplayNameTruncated", "runContext", "startedBy", "outputSnapshot", "precheckResult", "error", "usage", "triggerSummaryHash", "providerSessionIdHash", "attributionHash", "title", "sourceContext"}
-NESTED_FIELDS = {"runContext": {"kind", "repoId", "hostId"}, "startedBy": {"sessionId"}, "outputSnapshot": {"format", "capturedAt", "truncated", "content"}, "precheckResult": {"exitCode", "timedOut", "durationMs"}, "error": {"code", "type", "status", "name", "message"}, "usage": {"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "estimatedCostSource", "status", "provider", "model", "unavailableReason", "providerSessionIdHash", "attributionHash"}}
+NESTED_FIELDS = {"runContext": {"kind", "repoId", "hostId"}, "startedBy": {"sessionId"}, "outputSnapshot": {"format", "capturedAt", "truncated", "dayDataRead", "deliveryComplete", "content"}, "precheckResult": {"exitCode", "timedOut", "durationMs"}, "error": {"code", "type", "status", "name", "message"}, "usage": {"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "estimatedCostSource", "status", "provider", "model", "unavailableReason", "providerSessionIdHash", "attributionHash"}}
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/|_+-]{0,255}\Z")
 CLOSED_ENUMS = {"status": {"completed", "failed", "running", "pending", "fired", "missed", "expected", "unknown", "skipped_precheck", "n/d", "N/A", "PASS", "NOT_RUN", "BLOCKED"},
                 "trigger": {"scheduled", "manual", "retry", "unknown"},
@@ -45,6 +45,7 @@ CLOSED_ENUMS = {"status": {"completed", "failed", "running", "pending", "fired",
 TIMESTAMP_FIELDS = {"observed_at", "startedAt", "dispatchedAt", "createdAt", "launchedAt", "scheduledFor", "capturedAt", "scheduled_at", "due_at", "occurred_at", "grace_until", "completeness_observed_at", "as_of"}
 NUMERIC_FIELDS = {"runNumber", "exitCode", "durationMs", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "n", "d", "unknown_count", "not_run_count", "blocked_count", "late", "pending", "planned", "truncated", "complete", "failed", "pages_fetched", "completeness_truncated", "version", "schedule_revision", "minimum_sample", "grace_minutes"}
 BOOLEAN_FIELDS = {"enabled", "timedOut", "truncated", "complete", "failed", "pending", "planned", "completeness_truncated"}
+STRICT_BOOLEAN_FIELDS = {"dayDataRead", "deliveryComplete"}
 IDENTIFIER_FIELDS = {"id", "automationId", "automation_id", "source_id", "occurrence_key", "occurrence_id", "attempt_id", "result_id", "metric_id", "metric_version", "schedule_revision", "timezone", "workspaceId", "repoId", "hostId", "sessionId", "chatSessionId", "terminalSessionId", "terminalPaneKey", "terminalPtyId", "evidence_ref", "supersedes", "field", "acceptance_predicate_ref", "precheck"}
 FREE_TEXT_OBSERVATION_FIELDS = {"name", "workspaceDisplayName", "message", "title", "content", "path", "sourceContext", "error"}
 
@@ -451,6 +452,8 @@ def _safe_projected_value(key: str, value: Any) -> Any | None:
         if isinstance(value, int) and value in {0, 1}:
             return bool(value)
         return None
+    if key in STRICT_BOOLEAN_FIELDS:
+        return value if type(value) is bool else None
     if key in NUMERIC_FIELDS:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
