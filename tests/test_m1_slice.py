@@ -662,7 +662,7 @@ def test_slice2_a02_counts_only_fired_and_requires_start_evidence():
 
 def test_slice2_a04_predicate_stays_metadata_only_and_emits_explicit_missing():
     pred = load_acceptance(ROOT / "config/acceptance.toml")[0]
-    good = evaluate_predicate(pred, {"status": "completed", "outputSnapshot": {"truncated": False}, "error": None}, ["run:r1"])
+    good = evaluate_predicate(pred, {"status": "completed", "outputSnapshot": {"truncated": False, "dayDataRead": True, "deliveryComplete": True}, "error": None}, ["run:r1"])
     assert good["verdict"] == "PASS"
     missing = evaluate_predicate(pred, {"status": "completed", "body": "PRIVATE_BODY"})
     assert missing["verdict"] == "NOT_RUN"
@@ -676,6 +676,64 @@ def test_slice2_a04_predicate_stays_metadata_only_and_emits_explicit_missing():
     assert (scored["n"], scored["d"], scored["not_run_count"]) == (1, 2, 1)
     blocked = evaluate_predicate({**pred, "on_missing_field": "BLOCKED"}, {"status": "completed"})
     assert blocked["verdict"] == "BLOCKED" and blocked["checks"][1]["result"] == "BLOCKED"
+
+
+@pytest.mark.parametrize(("day_read", "delivery_complete", "expected"), [
+    (True, True, "PASS"),
+    (False, True, "FAIL"),
+    (True, False, "FAIL"),
+    (None, True, "NOT_RUN"),
+    (True, None, "NOT_RUN"),
+    (1, True, "NOT_RUN"),
+    (True, 1, "NOT_RUN"),
+    ("true", True, "NOT_RUN"),
+    (True, "true", "NOT_RUN"),
+    ("omit", True, "NOT_RUN"),
+    (True, "omit", "NOT_RUN"),
+])
+def test_t02_delivery_evidence_is_ledger_backed_and_visible_in_cli_report(tmp_path, capsys, day_read, delivery_complete, expected):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    occurrence = {
+        "occurrence_key": "t02-occurrence", "automation_id": "a87c384f-8137-4c31-bac7-71e76963b2de",
+        "schedule_revision": "1", "scheduled_at": "2026-12-19T09:00:00Z",
+        "due_at": "2026-12-19T09:05:00Z", "timezone": "UTC", "occurrence_kind": "scheduled",
+        "status": "fired", "occurred_at": "2026-12-19T09:01:00Z", "evidence_ref": "run:t02-run",
+        "late": 0, "grace_until": "2026-12-19T09:05:00Z", "pending": 0, "planned": 1,
+    }
+    upsert_occurrences(db, [occurrence])
+    snapshot = {"truncated": False, "dayDataRead": day_read, "deliveryComplete": delivery_complete}
+    if day_read == "omit":
+        snapshot.pop("dayDataRead")
+    if delivery_complete == "omit":
+        snapshot.pop("deliveryComplete")
+    upsert_observations(db, [{"id": "t02-run", "source_id": "run:t02-run", "automationId": occurrence["automation_id"],
+                             "observed_at": "2026-12-19T09:01:00Z", "status": "completed", "error": None,
+                             "outputSnapshot": snapshot}])
+    db.close()
+
+    assert main(["--config-dir", str(ROOT / "config"), "--db", str(db_path), "evaluate", "--metric", "A04",
+                 "--window", "2026-12-19 UTC", "--json"]) == 0
+    evaluated = json.loads(capsys.readouterr().out)
+    assert evaluated["checks"]
+    delivery_checks = {check["check_id"]: check["result"] for check in evaluated["checks"]}
+    assert delivery_checks["day-data-read"] == ("NOT_RUN" if day_read == "omit" or type(day_read) is not bool else "PASS" if day_read else "FAIL")
+    assert delivery_checks["delivery-complete"] == ("NOT_RUN" if delivery_complete == "omit" or type(delivery_complete) is not bool else "PASS" if delivery_complete else "FAIL")
+    assert (evaluated["n"], evaluated["d"]) == (int(expected == "PASS"), 1)
+
+    assert main(["--config-dir", str(ROOT / "config"), "--db", str(db_path), "report", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)["model"]
+    report_checks = {check["check_id"]: check["result"] for metric in report["metrics"] for check in metric.get("checks", [])}
+    assert report_checks == delivery_checks | {"status-completed": "PASS", "snapshot-complete": "PASS", "no-error": "PASS"}
+
+
+def test_t02_raw_fixture_does_not_yet_supply_delivery_evidence():
+    raw = json.loads((ROOT / "tests/fixtures/automation-run.json").read_text(encoding="utf-8"))
+    projected = project_run(raw)
+    assert "dayDataRead" not in raw.get("outputSnapshot", {})
+    assert "deliveryComplete" not in raw.get("outputSnapshot", {})
+    assert "dayDataRead" not in projected.get("outputSnapshot", {})
+    assert "deliveryComplete" not in projected.get("outputSnapshot", {})
 
 
 def test_a07_counts_unknown_occurrences_separately_from_known_failures():

@@ -6,6 +6,7 @@ from typing import Any
 from ..config import ConfigError
 
 METHODS = {"field_eq", "field_falsy", "field_truthy", "field_in"}
+BOOLEAN_DELIVERY_FIELDS = {"outputSnapshot.dayDataRead", "outputSnapshot.deliveryComplete"}
 
 
 def _value(record: dict[str, Any], path: str) -> tuple[bool, Any]:
@@ -26,6 +27,8 @@ def evaluate_predicate(predicate: dict[str, Any], record: dict[str, Any], eviden
         present, value = _value(record, field)
         if not present:
             result, note = predicate.get("on_missing_field", "NOT_RUN"), f"field {field} missing"
+        elif field in BOOLEAN_DELIVERY_FIELDS and type(value) is not bool:
+            result, note = predicate.get("on_missing_field", "NOT_RUN"), f"field {field} has invalid type"
         else:
             ok = (value == spec.get("value") if method == "field_eq" else
                   not bool(value) if method == "field_falsy" else

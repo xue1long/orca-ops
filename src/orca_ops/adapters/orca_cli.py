@@ -20,7 +20,7 @@ FIELDS_RUN: tuple[str, ...] = (
 )
 FIELDS_RUN_CONTEXT = ("kind", "repoId", "hostId")
 FIELDS_STARTED_BY = ("sessionId",)
-FIELDS_OUTPUT_SNAPSHOT = ("format", "capturedAt", "truncated")
+FIELDS_OUTPUT_SNAPSHOT = ("format", "capturedAt", "truncated", "dayDataRead", "deliveryComplete")
 FIELDS_PRECHECK = ("exitCode", "timedOut", "durationMs")
 FIELDS_ERROR = ("code", "type", "status", "name")
 FIELDS_USAGE = (

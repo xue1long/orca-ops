@@ -73,6 +73,7 @@ def load_acceptance(path: str | Path) -> list[dict[str, Any]]:
     methods = {"field_eq", "field_falsy", "field_truthy", "field_in"}
     fields = {"status", "trigger", "error", "precheckResult.exitCode", "precheckResult.timedOut",
               "precheckResult.durationMs", "outputSnapshot.truncated", "outputSnapshot.format",
+              "outputSnapshot.dayDataRead", "outputSnapshot.deliveryComplete",
               "usage.status", "usage.provider", "usage.model", "usage.inputTokens", "usage.outputTokens",
               "usage.cacheReadTokens", "usage.cacheWriteTokens", "usage.reasoningOutputTokens",
               "usage.totalTokens", "usage.estimatedCostUsd", "usage.estimatedCostSource", "usage.unavailableReason"}
@@ -96,6 +97,8 @@ def load_acceptance(path: str | Path) -> list[dict[str, Any]]:
             seen.add(check["id"])
             if method == "field_eq" and ("value" not in check or "values" in check):
                 raise ConfigError(f"{Path(path).name}: invalid acceptance check")
+            if field in {"outputSnapshot.dayDataRead", "outputSnapshot.deliveryComplete"} and (method != "field_eq" or type(check.get("value")) is not bool):
+                raise ConfigError(f"{Path(path).name}: invalid boolean delivery evidence check")
             if method == "field_in" and (not isinstance(check.get("values"), list) or not check["values"] or "value" in check):
                 raise ConfigError(f"{Path(path).name}: invalid acceptance check")
             if method in {"field_falsy", "field_truthy"} and ("value" in check or "values" in check):
