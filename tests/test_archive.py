@@ -112,6 +112,22 @@ checks = [{ id = "status", method = "field_eq", field = "status", value = "compl
     return db_path, config, archive
 
 
+def _backup_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    root = tmp_path / "profile"
+    data = root / "data"
+    data.mkdir(parents=True)
+    ledger = data / "ledger.sqlite"
+    _seed(ledger)
+    archive = data / "archive"
+    archive_eligible(ledger, _config(tmp_path), archive,
+                     as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    db = init_db(ledger)
+    upsert_observations(db, [{"id": "recent", "source_id": "run:recent", "automationId": "a1",
+                              "observed_at": datetime.now(timezone.utc).isoformat(), "status": "completed"}])
+    db.close()
+    return root, ledger, archive
+
+
 def test_archive_writes_compressed_contract_and_removes_only_expired_rows(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     _seed(db_path)
@@ -418,6 +434,74 @@ def test_replay_keeps_declared_optional_computational_omission_partial(tmp_path)
                            revision="current:partial-row")
     assert result["status"] == "partial_missing_data" and result["successful"] is False
     assert result["missing_dependencies"] == ["metric_results.window"]
+
+
+def test_backup_cli_snapshots_online_ledger_and_restore_cli_recovers_archive_batch(tmp_path, capsys):
+    root, ledger, archive = _backup_fixture(tmp_path)
+    live_connection = sqlite3.connect(ledger)
+    try:
+        source_db = init_db(ledger)
+        expected_rows = {table: rows(source_db, table) for table in (
+            "observations", "collection_attempts", "expected_occurrences", "metric_results")}
+        marker_rows = [tuple(row) for row in source_db.execute(
+            "SELECT marker_id,contract_version,shard_name,archived_at,cutoff_utc,row_count,sha256 FROM archive_markers ORDER BY shard_name")]
+        contract_version = source_db.execute("SELECT contract_version FROM archive_contract WHERE singleton=1").fetchone()[0]
+        source_db.close()
+        backup_dir = tmp_path / "backup-batch"
+        assert main(["--db", str(ledger), "backup", "--data-root", str(root),
+                     "--destination", str(backup_dir), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "ok"
+    finally:
+        live_connection.close()
+
+    package_manifest = json.loads((backup_dir / "backup-manifest-v1.json").read_text(encoding="utf-8"))
+    assert package_manifest["format_version"] == 1
+    assert package_manifest["content_refs"]["archive_manifest"] == "archive/manifest-v1.json"
+    assert package_manifest["content_refs"]["archive_shards"]
+    assert package_manifest["version_refs"]["source_commits"]
+    assert package_manifest["version_refs"]["config_hashes"]
+    assert {entry["path"] for entry in package_manifest["files"]} == {
+        "ledger.sqlite", "archive/manifest-v1.json", *package_manifest["content_refs"]["archive_shards"]}
+    for entry in package_manifest["files"]:
+        content = (backup_dir / entry["path"]).read_bytes()
+        assert len(content) == entry["size_bytes"]
+        assert hashlib.sha256(content).hexdigest() == entry["sha256"]
+    target = tmp_path / "restored-profile"
+    assert main(["restore", "--backup", str(backup_dir), "--target-root", str(target), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ok"
+    restored_db = init_db(target / "data" / "ledger.sqlite")
+    assert {table: rows(restored_db, table) for table in expected_rows} == expected_rows
+    assert [tuple(row) for row in restored_db.execute(
+        "SELECT marker_id,contract_version,shard_name,archived_at,cutoff_utc,row_count,sha256 FROM archive_markers ORDER BY shard_name")] == marker_rows
+    assert restored_db.execute("SELECT contract_version FROM archive_contract WHERE singleton=1").fetchone()[0] == contract_version
+    restored_db.close()
+    assert (target / "data" / "archive" / "manifest-v1.json").read_bytes() == (archive / "manifest-v1.json").read_bytes()
+    assert [(path.name, path.read_bytes()) for path in sorted((target / "data" / "archive").glob("*.jsonl.gz"))] == [
+        (path.name, path.read_bytes()) for path in sorted(archive.glob("*.jsonl.gz"))]
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "incomplete"])
+def test_restore_rejects_damaged_or_incomplete_batch_without_changing_source_or_target(tmp_path, damage):
+    root, ledger, _archive = _backup_fixture(tmp_path)
+    backup_dir = tmp_path / "backup-batch"
+    assert main(["--db", str(ledger), "backup", "--data-root", str(root),
+                 "--destination", str(backup_dir), "--json"]) == 0
+    manifest = json.loads((backup_dir / "backup-manifest-v1.json").read_text(encoding="utf-8"))
+    shard = backup_dir / manifest["content_refs"]["archive_shards"][0]
+    if damage == "corrupt":
+        shard.write_bytes(shard.read_bytes() + b"tamper")
+    else:
+        shard.unlink()
+    before = {path.relative_to(backup_dir).as_posix(): path.read_bytes()
+              for path in backup_dir.rglob("*") if path.is_file()}
+    target = tmp_path / "restore-target"
+    with pytest.raises(ArchiveError):
+        from orca_ops.backup import restore_backup
+        restore_backup(backup_dir, target)
+    assert not target.exists()
+    after = {path.relative_to(backup_dir).as_posix(): path.read_bytes()
+             for path in backup_dir.rglob("*") if path.is_file()}
+    assert after == before
 
 
 def test_archive_cli_uses_data_root_and_isolates_acl_side_effects(tmp_path, capsys, monkeypatch):

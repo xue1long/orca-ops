@@ -21,6 +21,7 @@ from .ops.reconciler import build_expected_occurrences
 from .ops.report import render
 from .storage import append_collection_attempts, init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
 from .archive import ArchiveError, CLOSED_ENUMS, ID_RE, archive_eligible, default_data_root, default_ledger_path, open_ledger, prepare_data_root, replay_current, replay_preflight
+from .backup import create_backup, restore_backup
 
 
 def _readonly_db(path: Path) -> sqlite3.Connection | None:
@@ -128,6 +129,14 @@ def _build_parser() -> argparse.ArgumentParser:
     archive = sub.add_parser("archive", help="archive eligible metadata to verified UTC compressed shards")
     archive.add_argument("--data-root", type=Path, help="defaults to LOCALAPPDATA/orca-ops")
     archive.add_argument("--json", action="store_true")
+    backup = sub.add_parser("backup", help="create a verified SQLite and archive backup batch")
+    backup.add_argument("--data-root", type=Path, help="defaults to LOCALAPPDATA/orca-ops")
+    backup.add_argument("--destination", type=Path, required=True, help="new backup batch directory")
+    backup.add_argument("--json", action="store_true")
+    restore = sub.add_parser("restore", help="restore a verified backup into a new isolated data root")
+    restore.add_argument("--backup", type=Path, required=True, help="backup batch directory")
+    restore.add_argument("--target-root", type=Path, required=True, help="new isolated restore directory")
+    restore.add_argument("--json", action="store_true")
     replay = sub.add_parser("replay", help="verify archived replay inputs and version availability")
     replay.add_argument("--data-root", type=Path, help="defaults to LOCALAPPDATA/orca-ops")
     replay.add_argument("--start", required=True, help="inclusive ISO timestamp")
@@ -263,6 +272,15 @@ def main(argv: list[str] | None = None) -> int:
             root = prepare_data_root(args.data_root or default_data_root())
             ledger = args.db or root / "data" / "ledger.sqlite"
             result = archive_eligible(ledger, config_dir, root / "data" / "archive")
+            _emit(result, args.json)
+            return 0
+        if args.command == "backup":
+            root = args.data_root or default_data_root()
+            result = create_backup(root, args.destination, ledger_path=args.db)
+            _emit(result, args.json)
+            return 0
+        if args.command == "restore":
+            result = restore_backup(args.backup, args.target_root)
             _emit(result, args.json)
             return 0
         if args.command == "replay":
