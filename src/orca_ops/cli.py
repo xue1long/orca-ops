@@ -13,8 +13,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .adapters.orca_cli import collect_automations, collect_runs
-from .config import ConfigError, load_metrics, load_plans
+from .config import ConfigError, load_acceptance, load_metrics, load_plans
 from .ops.evaluator import MetricError, evaluate, window_bounds
+from .ops.acceptance import evaluate_predicate
 from .ops.reconciler import build_expected_occurrences
 from .ops.report import render
 from .storage import append_collection_attempts, init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
@@ -134,12 +135,16 @@ def _emit(value: Any, as_json: bool) -> None:
 def _project_report_model(raw: dict[str, Any]) -> dict[str, Any]:
     """Allowlist synthetic report input too, so fixture data cannot echo arbitrary text."""
     freshness_fields = ("n", "d", "ratio", "last_success", "coverage", "quality", "truncated", "pages_fetched", "observation_parse_failures", "parse_failure_automation_ids", "collection_failures", "collection_failure_automation_ids")
-    metric_fields = ("metric_id", "metric_version", "window", "n", "d", "status", "as_of", "evidence_refs", "exclusions", "exclusion_count", "unknown_count")
+    metric_fields = ("metric_id", "metric_version", "window", "n", "d", "status", "as_of", "evidence_refs", "exclusions", "exclusion_count", "unknown_count", "not_run_count", "blocked_count", "checks")
     model = {"as_of": raw.get("as_of", "unknown"),
             "freshness": {key: raw["freshness"][key] for key in freshness_fields if key in raw.get("freshness", {})},
             "metrics": [{key: metric[key] for key in metric_fields if key in metric} for metric in raw.get("metrics", []) if isinstance(metric, dict)],
             "occurrence_summary": [{key: item[key] for key in ("automation_id", "generated", "fired", "skipped_precheck", "missed", "pending", "unknown") if key in item} for item in raw.get("occurrence_summary", []) if isinstance(item, dict)],
             "additional_runs": [{key: item[key] for key in ("automation_id", "evidence_ref", "occurrence_kind", "status") if key in item} for item in raw.get("additional_runs", []) if isinstance(item, dict)]}
+    for metric, original in zip(model["metrics"], [item for item in raw.get("metrics", []) if isinstance(item, dict)]):
+        if isinstance(original.get("checks"), list):
+            metric["checks"] = [{key: check[key] for key in ("check_id", "method", "result", "evidence_refs", "note") if key in check}
+                                for check in original["checks"] if isinstance(check, dict)]
     if "collection" in raw:
         collection_fields = ("pages_fetched", "truncated", "complete", "observation_parse_failures", "parse_failure_automation_ids", "collection_failures", "collection_failure_automation_ids")
         model["collection"] = {key: raw["collection"][key] for key in collection_fields if key in raw["collection"]}
@@ -158,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "doctor":
             plans = load_plans(config_dir / "plans.toml")
             metrics = load_metrics(config_dir / "metrics.toml")
+            if (config_dir / "acceptance.toml").exists():
+                load_acceptance(config_dir / "acceptance.toml")
             db = _readonly_db(args.db)
             coverage = _freshness(db)
             if db:
@@ -252,13 +259,44 @@ def main(argv: list[str] | None = None) -> int:
             definitions = load_metrics(config_dir / "metrics.toml")
             if args.metric not in definitions:
                 raise MetricError(f"unknown metric_id: {args.metric}")
-            if args.metric != "A01":
-                raise MetricError(f"metric is configured but not implemented in this slice: {args.metric}")
             window = args.window or f"{datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()} Asia/Shanghai"
             window_bounds(window)
+            predicates = load_acceptance(config_dir / "acceptance.toml") if args.metric == "A04" else []
             db = init_db(args.db)
             occurrences = rows(db, "expected_occurrences")
+            observations = rows(db, "observations")
+            if args.metric in {"A02", "A04"}:
+                payloads = {}
+                for observation in observations:
+                    try:
+                        payload = json.loads(observation["payload_json"])
+                        source_id = str(observation["source_id"])
+                        payloads[source_id] = payload
+                        if source_id.startswith("run:"):
+                            payloads["orca-run:" + source_id[4:]] = payload
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                enriched = []
+                by_automation = {item["applies_to"]["automation_id"]: item for item in predicates}
+                for occurrence in occurrences:
+                    run = payloads.get(str(occurrence.get("evidence_ref") or ""), {})
+                    # Occurrence fields (including normalized status) own the top-level
+                    # namespace. Raw observation fields stay nested so they cannot shadow it.
+                    item = {**occurrence, "run": run}
+                    if args.metric == "A04":
+                        predicate = by_automation.get(str(occurrence.get("automation_id")))
+                        if predicate:
+                            verification = evaluate_predicate(predicate, run, [occurrence.get("evidence_ref")] if occurrence.get("evidence_ref") else [])
+                            item["verdict"] = verification["verdict"]
+                            item["checks"] = verification["checks"]
+                        else:
+                            item["verdict"] = "NOT_RUN"
+                            item["checks"] = []
+                    enriched.append(item)
+                occurrences = enriched
             metric = evaluate(args.metric, occurrences, definitions[args.metric], window=window)
+            if args.metric == "A04":
+                metric["checks"] = [check for item in occurrences if item.get("checks") for check in item["checks"]]
             previous = [item for item in rows(db, "metric_results")
                         if item["metric_id"] == args.metric and item["window"] == window]
             if previous and metric.get("has_late_evidence"):
@@ -287,7 +325,9 @@ def main(argv: list[str] | None = None) -> int:
                                         "window": row["window"], "n": row["n"], "d": row["d"],
                                         "status": row["status"], "as_of": row["as_of"],
                                         "exclusions": json.loads(row["exclusions_json"]), "unknown_count": row.get("unknown_count", 0),
-                                        "evidence_refs": json.loads(row["evidence_refs_json"])})
+                                        "evidence_refs": json.loads(row["evidence_refs_json"]),
+                                        "checks": json.loads(row.get("checks_json") or "[]"),
+                                        "not_run_count": row.get("not_run_count", 0), "blocked_count": row.get("blocked_count", 0)})
                     occurrences = rows(db, "expected_occurrences")
                 counts: dict[str, Counter] = defaultdict(Counter)
                 for occurrence in occurrences:

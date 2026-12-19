@@ -17,3 +17,31 @@ formula = "successful_required_sources / required_sources"
 version = "1.0"
 window = "latest collection run"
 missing_rule = "missing sources remain in denominator"
+
+[metrics.A02]
+formula = "fired occurrences with startedAt, dispatchedAt, or launchedAt / fired occurrences"
+version = "1.0"
+definition = "Share of triggered occurrences with explicit execution start evidence."
+source_fields = ["expected_occurrences.status", "observations.startedAt", "observations.dispatchedAt", "observations.launchedAt"]
+evidence_index = "expected_occurrences.evidence_ref links to observations.source_id"
+inclusion_rule = "Only windowed occurrences with normalized occurrence status=fired enter the denominator; they remain in the denominator even when the linked run has no startedAt, dispatchedAt, or launchedAt evidence. skipped_precheck and missed occurrences are excluded."
+window = "YYYY-MM-DD IANA timezone business-local day, left-closed right-open"
+timezone = "Window IANA timezone converted to UTC"
+missing_rule = "Missing start evidence remains in denominator and not numerator"
+minimum_sample = 1
+threshold = "待指定；基线 §9 开放项"
+owner = "待指定；基线 §9 开放项"
+
+[metrics.A04]
+formula = "due results with all acceptance checks PASS / due expected results"
+version = "1.0"
+definition = "Share of due expected results that pass their versioned metadata-only acceptance predicate."
+source_fields = ["expected_occurrences.due_at", "expected_occurrences.pending", "observations.status", "observations.trigger", "observations.error", "observations.precheckResult.exitCode", "observations.precheckResult.timedOut", "observations.outputSnapshot.truncated", "observations.usage"]
+evidence_index = "checks[].evidence_refs reference observations.source_id; occurrence_key identifies denominator result"
+inclusion_rule = "Due planned results enter denominator; pending and not-yet-due results are excluded. NOT_RUN and BLOCKED are visible and do not pass."
+window = "YYYY-MM-DD IANA timezone business-local day, left-closed right-open"
+timezone = "Window IANA timezone converted to UTC"
+missing_rule = "Missing fields use predicate on_missing_field; unknown remains distinct"
+minimum_sample = 1
+threshold = "待指定；基线 §9 开放项"
+owner = "待指定；基线 §9 开放项"

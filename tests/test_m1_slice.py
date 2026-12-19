@@ -4,17 +4,38 @@ from pathlib import Path
 
 import pytest
 
-from orca_ops.adapters.orca_cli import occurrence_kind_from_trigger, occurrence_status_from_run, project_run
+from orca_ops.adapters.orca_cli import occurrence_kind_from_trigger, occurrence_status_from_run, project_run, project_automation
 from orca_ops.adapters import orca_cli
-from orca_ops.config import ConfigError, load_metrics, load_plans
+from orca_ops.config import ConfigError, load_acceptance, load_metrics, load_plans
 from orca_ops.cli import main
 from orca_ops.ops.evaluator import MetricError, evaluate
 from orca_ops.ops.reconciler import build_expected_occurrences
 from orca_ops.ops.report import render
+from orca_ops.ops.acceptance import evaluate_predicate
 from orca_ops.storage import init_db, rows, upsert_metric_results, upsert_observations, upsert_occurrences
 from orca_ops.storage import append_collection_attempts
 
 ROOT = Path(__file__).parents[1]
+
+
+def _markdown_literal_violations(source):
+    """Return Markdown path/string literals found anywhere in test source."""
+    import ast
+
+    tree = ast.parse(source)
+    suffix = "." + "md"
+    violations = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            continue
+        value = node.value
+        # Rule 4: fixture paths may be passed as test input, but tests must
+        # make assertions about their structural handling rather than content.
+        normalized = value.replace("\\", "/")
+        fixture_path = normalized.startswith("tests/fixtures/") and normalized.endswith(suffix)
+        if suffix in value and not fixture_path:
+            violations.append((node.lineno, value))
+    return violations
 
 
 def plans():
@@ -530,6 +551,13 @@ def test_f6_metric_definition_has_window_sources_inclusion_threshold_and_owner()
     assert "grace_until" in definition["inclusion_rule"] and "待指定" in definition["owner"]
 
 
+def test_slice2_a02_inclusion_rule_stands_alone_on_missing_start_evidence():
+    inclusion_rule = load_metrics(ROOT / "config/metrics.toml")["A02"]["inclusion_rule"]
+    assert "status=fired" in inclusion_rule
+    assert "remain in the denominator" in inclusion_rule
+    assert "startedAt" in inclusion_rule and "dispatchedAt" in inclusion_rule and "launchedAt" in inclusion_rule
+
+
 def test_f7_f8_pending_exclusions_are_separate_and_denominator_evidence_is_kept():
     items = [
         {"occurrence_key": "due", "scheduled_at": "2026-12-19T00:00:00Z", "status": "missed", "planned": 1, "pending": 0, "occurrence_kind": "scheduled", "evidence_ref": "slot:due"},
@@ -614,6 +642,143 @@ def test_f13_cli_passes_truncated_observation_state_into_reconciliation(tmp_path
     db.close()
 
 
+def test_slice2_a02_counts_only_fired_and_requires_start_evidence():
+    rows_ = [
+        {"status": "fired", "scheduled_at": "2026-12-19T01:00:00Z", "startedAt": "2026-12-19T01:01:00Z"},
+        {"status": "fired", "scheduled_at": "2026-12-19T02:00:00Z"},
+        {"status": "skipped_precheck", "scheduled_at": "2026-12-19T03:00:00Z"},
+        {"status": "missed", "scheduled_at": "2026-12-19T04:00:00Z"},
+    ]
+    got = evaluate("A02", rows_, {"version": "1.0"}, window="2026-12-19 UTC")
+    assert (got["n"], got["d"]) == (1, 2)
+
+
+def test_slice2_a04_predicate_stays_metadata_only_and_emits_explicit_missing():
+    pred = load_acceptance(ROOT / "config/acceptance.toml")[0]
+    good = evaluate_predicate(pred, {"status": "completed", "outputSnapshot": {"truncated": False}, "error": None}, ["run:r1"])
+    assert good["verdict"] == "PASS"
+    missing = evaluate_predicate(pred, {"status": "completed", "body": "PRIVATE_BODY"})
+    assert missing["verdict"] == "NOT_RUN"
+    assert missing["checks"][1]["result"] == "NOT_RUN"
+    assert "PRIVATE_BODY" not in json.dumps(missing)
+    scored = evaluate("A04", [
+        {"status": "fired", "scheduled_at": "2026-12-19T01:00:00Z", "verdict": "PASS"},
+        {"status": "fired", "scheduled_at": "2026-12-19T02:00:00Z", "verdict": "NOT_RUN"},
+        {"status": "expected", "scheduled_at": "2026-12-19T03:00:00Z", "pending": 1, "verdict": "PASS"},
+    ], {"version": "1.0"}, window="2026-12-19 UTC")
+    assert (scored["n"], scored["d"], scored["not_run_count"]) == (1, 2, 1)
+    blocked = evaluate_predicate({**pred, "on_missing_field": "BLOCKED"}, {"status": "completed"})
+    assert blocked["verdict"] == "BLOCKED" and blocked["checks"][1]["result"] == "BLOCKED"
+
+
+def test_slice2_invalid_predicate_config_has_no_ledger_side_effect(tmp_path, capsys):
+    config = tmp_path / "config"
+    config.mkdir()
+    config.joinpath("metrics.toml").write_text((ROOT / "config/metrics.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    config.joinpath("acceptance.toml").write_text('[[acceptance]]\nid="p"\nversion=1\napplies_to={automation_id="a1"}\non_missing_field="NOT_RUN"\nchecks=[{id="c",method="eval",field="body",value="x"}]\n', encoding="utf-8")
+    db = tmp_path / "ledger.sqlite"
+    assert main(["--config-dir", str(config), "--db", str(db), "evaluate", "--metric", "A04", "--window", "2026-12-19 UTC"]) != 0
+    output = capsys.readouterr()
+    assert "eval" not in output.out + output.err and "Traceback" not in output.err
+    assert not db.exists()
+
+
+@pytest.mark.parametrize("char", ["\u200b", "\u202e", "\u00ad", "\x01"])
+def test_slice2_text_rejects_unicode_format_and_control_characters(tmp_path, char):
+    path = tmp_path / "metrics.toml"
+    path.write_text('[metrics.X]\nformula="f"\nversion="1"\nwindow="w"\nmissing_rule="' + char + '"\n', encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_metrics(path)
+
+
+def test_slice2_external_text_is_bounded_and_unknown_fields_are_dropped():
+    automation = project_automation({"id": "a", "name": "n" * 140, "secret": "SENTINEL"})
+    run = project_run({"id": "r", "workspaceDisplayName": "w" * 140, "runContext": {"kind": "x", "secret": "SENTINEL"},
+                       "startedBy": {"sessionId": "s", "secret": "SENTINEL"},
+                       "outputSnapshot": {"truncated": False, "secret": "SENTINEL"},
+                       "precheckResult": {"exitCode": 0, "secret": "SENTINEL"},
+                       "error": {"code": "E", "secret": "SENTINEL"},
+                       "usage": {"totalTokens": 3, "secret": "SENTINEL"}})
+    assert len(automation["name"]) == len(run["workspaceDisplayName"]) == 128
+    assert automation["nameTruncated"] and run["workspaceDisplayNameTruncated"]
+    assert "SENTINEL" not in json.dumps([automation, run])
+    from orca_ops.cli import _project_report_model
+    assert "secret" not in json.dumps(_project_report_model({"metrics": [{"metric_id": "A04", "checks": [{"check_id": "c", "method": "field_eq", "result": "PASS", "evidence_refs": [], "note": "ok", "secret": "SENTINEL"}]}]}))
+
+
+def test_slice2_window_end_is_excluded():
+    got = evaluate("A01", [{"status": "fired", "scheduled_at": "2026-12-20T00:00:00Z", "occurrence_kind": "scheduled"}], window="2026-12-19 UTC")
+    assert got["d"] == 0 and got["status"] == "N/A"
+
+
+def _seed_cli_metric_ledger(db_path):
+    db = init_db(db_path)
+    upsert_occurrences(db, [{"occurrence_key": "slot-1", "automation_id": "a1", "schedule_revision": "1",
+        "scheduled_at": "2026-12-19T09:00:00+00:00", "due_at": "2026-12-19T09:00:00+00:00",
+        "timezone": "UTC", "occurrence_kind": "scheduled", "status": "fired", "occurred_at": "2026-12-19T09:01:00+00:00",
+        "evidence_ref": "run:r1", "late": 0, "grace_until": "2026-12-19T09:05:00+00:00", "pending": 0, "planned": 1}])
+    upsert_observations(db, [{"id": "r1", "automationId": "a1", "source_id": "run:r1", "observed_at": "2026-12-19T09:02:00Z",
+        "status": "completed", "startedAt": "2026-12-19T09:01:00Z", "trigger": "scheduled",
+        "outputSnapshot": {"truncated": False}, "error": None}])
+    db.close()
+
+
+def _run_cli_metric(db_path, metric, capsys, config_dir=None):
+    args = ["--db", str(db_path)]
+    if config_dir:
+        args += ["--config-dir", str(config_dir)]
+    args += ["evaluate", "--metric", metric, "--window", "2026-12-19 UTC", "--json"]
+    assert main(args) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_slice2_a01_cli_counts_fired_occurrence_from_real_ledger(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed_cli_metric_ledger(db_path)
+    got = _run_cli_metric(db_path, "A01", capsys)
+    assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
+
+
+def test_slice2_a02_cli_keeps_occurrence_status_when_run_is_completed(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed_cli_metric_ledger(db_path)
+    got = _run_cli_metric(db_path, "A02", capsys)
+    assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
+
+
+def test_slice2_a04_cli_counts_due_pass_predicate_from_real_ledger(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed_cli_metric_ledger(db_path)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("metrics.toml").write_text((ROOT / "config/metrics.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    config_dir.joinpath("acceptance.toml").write_text('''version = "1.0"\n[[acceptance]]\nid = "test"\nversion = 1\napplies_to = { automation_id = "a1" }\non_missing_field = "NOT_RUN"\nchecks = [\n  { id = "status", method = "field_eq", field = "status", value = "completed" },\n  { id = "snapshot", method = "field_eq", field = "outputSnapshot.truncated", value = false },\n  { id = "no-error", method = "field_falsy", field = "error" },\n]\n''', encoding="utf-8")
+    got = _run_cli_metric(db_path, "A04", capsys, config_dir)
+    assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
+
+
+def test_slice2_markdown_literal_lint_self_proves_rules():
+    md_suffix = "." + "md"
+    bad_samples = [
+        'def test_doc():\n    text = Path("docs/a' + md_suffix + '").read_text()\n    assert "说明 散文" in text\n',
+        '_read = lambda: Path("docs/a' + md_suffix + '").read_text()\nassert "说明 散文" in _read()\n',
+        'def load_doc(path):\n    return Path(path).read_text()\ndef test_doc():\n    assert "说明 散文" in load_doc("docs/a' + md_suffix + '")\n',
+        'def test_doc():\n    parts = [Path("docs/a' + md_suffix + '").read_text()]\n    assert "说明 散文" in parts[0]\n',
+    ]
+    for sample in bad_samples:
+        assert _markdown_literal_violations(sample)
+
+    legal_samples = [
+        'def test_identifier():\n    assert "pages_fetched" in value\n',
+        'def test_sentinel():\n    assert "PRIVATE_SENTINEL" not in encoded\n',
+        'def test_fixture_path():\n    path = "tests/fixtures/sample' + md_suffix + '"\n    assert path.startswith("tests/fixtures/")\n',
+    ]
+    for sample in legal_samples:
+        assert _markdown_literal_violations(sample) == []
+
+    for path in (ROOT / "tests").glob("test_*.py"):
+        violations = _markdown_literal_violations(path.read_text(encoding="utf-8"))
+        assert not violations, f"Markdown literals are forbidden in test source {path}: {violations}"
 def test_f14_late_event_evaluate_revision_persists_reason(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     db = init_db(db_path)

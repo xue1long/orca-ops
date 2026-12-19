@@ -47,7 +47,7 @@ report `--json` 的 `model` 是 Markdown 的超集，只多纯结构字段（fre
 
 对账遇到无法解析的 observation payload 时继续处理其他观测，但将该行按数据库中的 automation ID 和时间作为截断/未知完整性证据，避免把损坏记录造成的缺 run 误判为 missed。损坏行条数及 automation ID 列表以 `observation_parse_failures` / `parse_failure_automation_ids` 结构化呈现在 `doctor --json` 与报告中；报告 Markdown 显示失败条数与 ID。
 
-采集器只将明确的空 list 视为零条记录；响应缺少 `runs` / `automations` 字段、字段不是 list、记录不是对象或命令退出失败都会报错。列表层或 runs 子采集失败会为受影响的 automation 写入 `collection_failed=true`、`collection_truncated=true` 的失败观测，该观测可供诊断但不能作为完整性证据；失败计数与 automation ID 在 collect 输出、`doctor --json` 和报告 JSON/Markdown 中可见。配置校验失败发生在工作开始前，必须零副作用且不创建台账；采集失败代表已尝试工作，允许创建台账留下失败证据。列表层失败后可继续 reconcile：失败观测本身不会把槽位判为 missed；此前完整采集仍是其观测时间覆盖范围内的有效证据，失败状态同时保持可见。该边界与续接行为见 ADR 0008。
+采集器只将明确的空 list 视为零条记录；响应缺少 `runs` / `automations` 字段、字段不是 list、记录不是对象或命令退出失败都会报错。列表层或 runs 子采集失败会为受影响的 automation 写入 `collection_attempts` 失败记录，该记录可供诊断但不能作为完整性证据；失败计数与 automation ID 在 collect 输出、`doctor --json` 和报告 JSON/Markdown 中可见。配置校验失败发生在工作开始前，必须零副作用且不创建台账；采集失败代表已尝试工作，允许创建台账留下失败证据。列表层失败后可继续 reconcile：失败记录本身不会把槽位判为 missed；此前完整采集仍是其观测时间覆盖范围内的有效证据，失败状态同时保持可见。该边界与续接行为见 ADR 0008。
 
 ## 本轮逐项修复
 
