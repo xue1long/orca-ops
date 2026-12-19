@@ -31,7 +31,7 @@ def window_bounds(window: str) -> tuple[datetime, datetime]:
 
 
 def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str, Any] | None = None, *, window: str = "unspecified", as_of: str | None = None) -> dict[str, Any]:
-    if metric_id not in {"A01", "A02", "A04", "A07"}:
+    if metric_id not in {"A01", "A02", "A04", "A06", "A07"}:
         raise MetricError(f"unknown or unimplemented metric_id: {metric_id}")
     definition = definition or {"version": "1.0", "minimum_sample": 1}
     start, end = window_bounds(window)
@@ -46,7 +46,25 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
             continue
         if instant.tzinfo is not None and start <= instant.astimezone(timezone.utc) < end:
             in_window.append(item)
-    if metric_id == "A02":
+    if metric_id == "A06":
+        relevant = [item for item in in_window if item.get("occurrence_kind", "scheduled") == "scheduled"
+                    and item.get("planned", 1) and not item.get("pending", 0)]
+        d = len(relevant)
+        exec_pass = accept_pass = unknown = 0
+        for item in relevant:
+            run = item.get("run") if isinstance(item.get("run"), dict) else {}
+            started = any(run.get(field) or item.get(field) for field in ("startedAt", "dispatchedAt", "launchedAt", "started_at", "dispatched_at", "launched_at"))
+            status = run.get("status")
+            execution = "PASS" if status == "completed" and started else "FAIL" if status == "failed" else "unknown"
+            acceptance = item.get("verdict", item.get("acceptance_verdict", "unknown"))
+            if execution == "PASS": exec_pass += 1
+            if acceptance == "PASS": accept_pass += 1
+            if execution == "unknown" or acceptance in {"unknown", "NOT_RUN"}: unknown += 1
+            item["execution_result"] = execution
+            item["acceptance_result"] = acceptance
+        n = sum(item.get("execution_result") == "PASS" and item.get("acceptance_result") == "PASS" for item in relevant)
+        exclusions = []
+    elif metric_id == "A02":
         relevant = [item for item in in_window if item.get("status") == "fired"]
         n = sum(any((item.get("run") if isinstance(item.get("run"), dict) else item).get(field)
                     for field in ("startedAt", "dispatchedAt", "launchedAt", "started_at", "dispatched_at", "launched_at"))
@@ -92,7 +110,7 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
         unknown = n
     if d == 0:
         status, n_value, d_value = "N/A", None, 0
-    elif unknown and metric_id != "A07":
+    elif unknown and metric_id not in {"A06", "A07"}:
         status, n_value, d_value = "unknown", None, d
     elif d < int(definition.get("minimum_sample", 1)):
         status, n_value, d_value = "INSUFFICIENT_BASELINE", n, d
@@ -112,4 +130,8 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
             "unknown_count": unknown, "has_late_evidence": has_late_evidence,
             "status": status, "as_of": stamp, "metric_version": definition["version"], "evidence_refs": refs,
             "not_run_count": sum(item.get("verdict", item.get("acceptance_verdict")) == "NOT_RUN" for item in relevant) if metric_id == "A04" else 0,
-            "blocked_count": sum(item.get("verdict", item.get("acceptance_verdict")) == "BLOCKED" for item in relevant) if metric_id == "A04" else 0}
+            "blocked_count": sum(item.get("verdict", item.get("acceptance_verdict")) == "BLOCKED" for item in relevant) if metric_id == "A04" else 0,
+            "execution_pass_count": sum(item.get("execution_result") == "PASS" for item in relevant) if metric_id == "A06" else 0,
+            "acceptance_pass_count": sum(item.get("acceptance_result") == "PASS" for item in relevant) if metric_id == "A06" else 0,
+            "execution_fail_count": sum(item.get("execution_result") == "FAIL" for item in relevant) if metric_id == "A06" else 0,
+            "acceptance_not_pass_count": sum(item.get("acceptance_result") != "PASS" for item in relevant) if metric_id == "A06" else 0}

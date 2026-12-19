@@ -398,11 +398,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise MetricError(f"unknown metric_id: {args.metric}")
             window = args.window or f"{datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()} Asia/Shanghai"
             window_bounds(window)
-            predicates = load_acceptance(config_dir / "acceptance.toml") if args.metric == "A04" else []
+            predicates = load_acceptance(config_dir / "acceptance.toml") if args.metric in {"A04", "A06"} else []
             db = init_db(args.db)
             occurrences = rows(db, "expected_occurrences")
             observations = rows(db, "observations")
-            if args.metric in {"A02", "A04"}:
+            if args.metric in {"A02", "A04", "A06"}:
                 payloads = {}
                 for observation in observations:
                     try:
@@ -420,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
                     # Occurrence fields (including normalized status) own the top-level
                     # namespace. Raw observation fields stay nested so they cannot shadow it.
                     item = {**occurrence, "run": run}
-                    if args.metric == "A04":
+                    if args.metric in {"A04", "A06"}:
                         predicate = by_automation.get(str(occurrence.get("automation_id")))
                         if predicate:
                             verification = evaluate_predicate(predicate, run, [occurrence.get("evidence_ref")] if occurrence.get("evidence_ref") else [])
@@ -432,8 +432,13 @@ def main(argv: list[str] | None = None) -> int:
                     enriched.append(item)
                 occurrences = enriched
             metric = evaluate(args.metric, occurrences, definitions[args.metric], window=window)
-            if args.metric == "A04":
+            if args.metric in {"A04", "A06"}:
                 metric["checks"] = [check for item in occurrences if item.get("checks") for check in item["checks"]]
+            if args.metric == "A06":
+                metric["checks"] = [
+                    {"check_id": "execution", "method": "raw_run_status_and_start_evidence", "result": f"PASS={metric['execution_pass_count']}, FAIL={metric['execution_fail_count']}, UNKNOWN={metric['unknown_count']}"},
+                    {"check_id": "acceptance", "method": "versioned_acceptance_predicate", "result": f"PASS={metric['acceptance_pass_count']}, NOT_PASS={metric['acceptance_not_pass_count']}"},
+                ] + metric["checks"]
             previous = [item for item in rows(db, "metric_results")
                         if item["metric_id"] == args.metric and item["window"] == window]
             if previous and metric.get("has_late_evidence"):

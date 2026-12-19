@@ -806,6 +806,49 @@ def test_a07_cli_evaluates_unknown_occurrences_from_real_ledger(tmp_path, capsys
     assert "### A07" in report and "- n/d: 1/2" in report and "- Unknown: 1" in report
 
 
+def test_a06_cli_joint_conditions_and_unknowns_from_real_ledger(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    base = {"automation_id": "a1", "schedule_revision": "1", "timezone": "UTC", "occurrence_kind": "scheduled",
+            "scheduled_at": "2026-12-19T09:00:00+00:00", "due_at": "2026-12-19T09:00:00+00:00",
+            "grace_until": "2026-12-19T09:05:00+00:00", "late": 0, "pending": 0, "planned": 1}
+    rows = [
+        ("pass", "fired", "completed", True, False),
+        ("not-completed", "fired", "running", True, False),
+        ("acceptance-fail", "fired", "completed", True, True),
+        ("no-start", "fired", "completed", False, False),
+        ("unknown", "unknown", None, False, False),
+    ]
+    occs, runs = [], []
+    for key, state, run_status, started, bad_acceptance in rows:
+        ref = "run:" + key if run_status else None
+        occs.append({**base, "occurrence_key": key, "scheduled_at": f"2026-12-19T09:0{len(occs)}:00+00:00", "due_at": f"2026-12-19T09:0{len(occs)}:00+00:00", "status": state, "evidence_ref": ref})
+        if run_status:
+            runs.append({"id": key, "automationId": "a1", "source_id": ref, "observed_at": "2026-12-19T10:00:00Z",
+                         "status": run_status, "trigger": "scheduled", "startedAt": "2026-12-19T09:01:00Z" if started else None,
+                         "outputSnapshot": {"truncated": bad_acceptance}, "error": "failure" if bad_acceptance else None})
+    upsert_occurrences(db, occs)
+    upsert_observations(db, runs)
+    db.close()
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    cfg.joinpath("metrics.toml").write_text((ROOT / "config/metrics.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    cfg.joinpath("acceptance.toml").write_text('''version = "1.0"\n[[acceptance]]\nid = "test"\nversion = 1\napplies_to = { automation_id = "a1" }\non_missing_field = "NOT_RUN"\nchecks = [\n { id = "status", method = "field_eq", field = "status", value = "completed" },\n { id = "snapshot", method = "field_eq", field = "outputSnapshot.truncated", value = false },\n { id = "error", method = "field_falsy", field = "error" },\n]\n''', encoding="utf-8")
+    got = _run_cli_metric(db_path, "A06", capsys, cfg)
+    assert (got["n"], got["d"], got["unknown_count"]) == (1, 5, 3)
+    assert got["execution_pass_count"] == 2 and got["execution_fail_count"] == 0
+    assert got["acceptance_pass_count"] == 2
+    assert {x["check_id"] for x in got["checks"]} >= {"execution", "acceptance"}
+    assert main(["--db", str(db_path), "report"]) == 0
+    report = capsys.readouterr().out
+    assert "### A06" in report and "execution: PASS=2, FAIL=0, UNKNOWN=3" in report and "acceptance: PASS=2, NOT_PASS=3" in report
+
+
+def test_a06_zero_denominator(tmp_path):
+    got = evaluate("A06", [], {"version": "1.0"}, window="2026-12-19 UTC")
+    assert (got["n"], got["d"], got["status"]) == (None, 0, "N/A")
+
+
 def test_slice2_markdown_literal_lint_self_proves_rules():
     md_suffix = "." + "md"
     bad_samples = [

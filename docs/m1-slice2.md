@@ -1,9 +1,10 @@
-# M1 垂直切片 2：A02、A04 与验收谓词
+# M1 垂直切片 2：A02、A04、A06 与验收谓词
 
 ## 实现
 
 - A02 以窗口内 fired occurrence 为分母；关联 run 的 `startedAt`、`dispatchedAt` 或 `launchedAt` 存在时计入分子。skipped_precheck 与 missed 排除。
 - A04 对窗口内到期且非 pending 的计划结果计分母。配置谓词仅可访问已采集元数据；版本化声明见 `config/acceptance.toml`，method 仅支持 field_eq、field_falsy、field_truthy、field_in。输出含 checks、NOT_RUN/BLOCKED 计数；谓词命中不等于业务成功。
+- A06 的分母为窗口内 grace 已过的计划 scheduled occurrence。分子要求 occurrence 已 fired、关联原始 run status 为 completed、存在 startedAt/dispatchedAt/launchedAt 启动证据，且适用的版本化 acceptance predicate 独立 PASS。执行与验收结果分别输出；未识别状态及缺证据归 unknown，只有明确的 failed 是执行失败。
 - 报告 fixture、JSON model 与 Markdown 渲染只接收结构化 allowlist；check 的 note 不回显被检查值。
 - 配置文本拒绝 Unicode Cf/Cc，允许中文。automation name 与 workspaceDisplayName 长度最多 128；超长截断并置 `nameTruncated` / `workspaceDisplayNameTruncated`。控制符与格式符输入拒绝。它们不参与指标字段与公式。
 - 时间窗口使用左闭右开。采集尝试每次追加，run 观测按 source ID 幂等。历史会持续增长；未获用户批准前不自动删除或压缩。
@@ -53,4 +54,4 @@
 
 ## 未实现
 
-A06/A07、R01/R06a-c、Signal、Issue、Repair、ApprovalRef、自动修复、自动派发和 OrcaWriteGateway 均未实现。试点验收配置只判断 metadata，不能替代人工业务验收。采集尝试的保留期尚待用户决定。
+A07、R01/R06a-c、Signal、Issue、Repair、ApprovalRef、自动修复、自动派发和 OrcaWriteGateway 均未实现。A06/A04 验收谓词只判断采集到的 metadata，不能替代人工业务验收；当前采集投影不提供更细致的通用终态分类。采集尝试的保留期尚待用户决定。
