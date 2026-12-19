@@ -1,0 +1,4 @@
+[
+  {"id":"pass-001","automationId":"pilot-precheck","runNumber":2,"scheduledFor":"2026-12-19T12:00:00Z","startedAt":"2026-12-19T12:00:01Z","status":"completed","trigger":"scheduled","precheckResult":{"exitCode":0,"timedOut":false,"durationMs":54,"stdout":"SENSITIVE_PASS_STDOUT","stderr":""}},
+  {"id":"skip-001","automationId":"pilot-precheck","runNumber":1,"scheduledFor":"2026-12-19T00:18:00Z","status":"skipped_precheck","trigger":"scheduled","precheckResult":{"exitCode":3,"timedOut":false,"durationMs":137,"stdout":"SENSITIVE_SKIP_STDOUT","stderr":"SENSITIVE_SKIP_STDERR","command":"D:\\private\\script.cmd"}}
+]

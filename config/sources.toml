@@ -1,0 +1,7 @@
+version = "1.0"
+
+[[source]]
+id = "orca_automations"
+command = ["automations", "list"]
+required = true
+fields = ["id", "name", "enabled", "schedule", "timezone", "nextRunAt", "lastRunAt", "createdAt", "updatedAt", "status", "triggerType", "scheduleRevision"]
