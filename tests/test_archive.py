@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import gzip
+import json
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from orca_ops.archive import ArchiveError, archive_eligible, default_ledger_path, init_archive_schema, replay_preflight
+from orca_ops.cli import main
+from orca_ops.storage import init_db, rows, upsert_observations
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_default_ledger_path_uses_per_user_root_when_configured(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert default_ledger_path() == tmp_path / "orca-ops" / "data" / "ledger.sqlite"
+
+
+def _config(tmp_path: Path) -> Path:
+    config = tmp_path / "config"
+    config.mkdir()
+    for name in ("plans.toml", "metrics.toml", "acceptance.toml"):
+        shutil.copyfile(ROOT / "config" / name, config / name)
+    return config
+
+
+def _seed(db_path: Path, *, unsafe: bool = False) -> None:
+    db = init_db(db_path)
+    upsert_observations(db, [{"id": "run1", "source_id": "run:run1", "automationId": "a1",
+                              "observed_at": "2020-01-02T12:00:00Z", "status": "completed",
+                              **({"private": "sentinel"} if unsafe else {})}])
+    db.execute("INSERT INTO collection_attempts VALUES(?,?,?,?,?,?,?)",
+                ("attempt1", "a1", "2020-01-02T12:00:00Z", 1, 0, 0, 1))
+    db.commit()
+    db.close()
+
+
+def test_archive_writes_compressed_contract_and_removes_only_expired_rows(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    result = archive_eligible(db_path, _config(tmp_path), tmp_path / "archive",
+                              as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert result["rows_archived"] == 2
+    shard = tmp_path / "archive" / "2020-01-02.jsonl.gz"
+    doc = json.loads(gzip.decompress(shard.read_bytes()))
+    assert doc["contract_version"] == 1 and doc["metadata_only"] is True
+    assert {item["table"] for item in doc["records"] if item["kind"] == "row"} == {"observations", "collection_attempts"}
+    db = init_db(db_path)
+    assert rows(db, "observations") == [] and rows(db, "collection_attempts") == []
+    assert db.execute("SELECT count(*) FROM archive_markers").fetchone()[0] == 1
+    db.close()
+    checked = replay_preflight(tmp_path / "archive", start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                               executable_commit=doc["source_commit"])
+    assert checked["status"] == "ready" and checked["successful"] is False
+
+
+def test_archive_allowlist_failure_keeps_entire_hot_batch(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path, unsafe=True)
+    with pytest.raises(ArchiveError, match="allowlist"):
+        archive_eligible(db_path, _config(tmp_path), tmp_path / "archive",
+                         as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    db = init_db(db_path)
+    assert len(rows(db, "observations")) == 1 and len(rows(db, "collection_attempts")) == 1
+    assert not (tmp_path / "archive").exists()
+    db.close()
+
+
+def test_hot_window_rows_are_not_archived(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    upsert_observations(db, [{"id": "new", "source_id": "run:new", "automationId": "a1",
+                              "observed_at": "2020-02-20T12:00:00Z", "status": "completed"}])
+    db.close()
+    result = archive_eligible(db_path, _config(tmp_path), tmp_path / "archive",
+                              as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert result["rows_archived"] == 0
+    assert len(rows(init_db(db_path), "observations")) == 1
+
+
+def test_replay_reports_missing_integrity_and_version_without_fallback(tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    assert replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z")["status"] == "incomplete_inputs"
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                            executable_commit="different") ["status"] == "unavailable_version"
+    manifest_path = archive / "manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["shards"][0]["shard"] = "..\\ledger.sqlite"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                            current_version=True)["status"] == "integrity_failed"
+    manifest["shards"][0]["shard"] = "2020-01-02.jsonl.gz"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    shard = archive / "2020-01-02.jsonl.gz"
+    shard.write_bytes(shard.read_bytes() + b"corrupt")
+    assert replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                            current_version=True)["status"] == "integrity_failed"
+
+
+def test_replay_cli_requires_explicit_current_version_and_exposes_missing(tmp_path, capsys):
+    result = main(["replay", "--data-root", str(tmp_path), "--start", "2020-01-02T00:00:00Z",
+                   "--end", "2020-01-03T00:00:00Z", "--json"])
+    assert result == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "incomplete_inputs"
+
+
+def test_archive_cli_uses_data_root_and_isolates_acl_side_effects(tmp_path, capsys, monkeypatch):
+    import orca_ops.archive as archive_module
+
+    monkeypatch.setattr(archive_module, "_restrict_windows_acl", lambda _path: None)
+    root = tmp_path / "profile"
+    ledger = root / "data" / "ledger.sqlite"
+    ledger.parent.mkdir(parents=True)
+    _seed(ledger)
+    assert main(["--config-dir", str(_config(tmp_path)), "archive", "--data-root", str(root), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["rows_archived"] == 2
+    assert (root / "data" / "backups").is_dir()
+
+
+def test_archive_schema_contract_is_idempotently_initialized(tmp_path):
+    db = init_db(tmp_path / "ledger.sqlite")
+    init_archive_schema(db)
+    init_archive_schema(db)
+    assert db.execute("SELECT contract_version FROM archive_contract WHERE singleton=1").fetchone()[0] == 1
+    db.close()

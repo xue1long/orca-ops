@@ -19,6 +19,7 @@ from .ops.acceptance import evaluate_predicate
 from .ops.reconciler import build_expected_occurrences
 from .ops.report import render
 from .storage import append_collection_attempts, init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
+from .archive import ArchiveError, archive_eligible, default_data_root, default_ledger_path, prepare_data_root, replay_preflight
 
 
 def _readonly_db(path: Path) -> sqlite3.Connection | None:
@@ -114,7 +115,7 @@ def _latest_collections(observations: list[dict[str, Any]]) -> dict[str, dict[st
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="orca-ops")
     parser.add_argument("--config-dir", type=Path, default=Path("config"))
-    parser.add_argument("--db", type=Path, default=Path("data/ledger.sqlite"))
+    parser.add_argument("--db", type=Path, help="SQLite ledger path; defaults under LOCALAPPDATA/orca-ops on Windows")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("collect", "reconcile", "evaluate", "report", "doctor"):
         command = sub.add_parser(name)
@@ -125,6 +126,15 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.choices["evaluate"].add_argument("--metric", default="A01")
     sub.choices["evaluate"].add_argument("--window", default=None)
     sub.choices["report"].add_argument("--fixture", type=Path, help="read a synthetic report model JSON without writing")
+    archive = sub.add_parser("archive", help="archive eligible metadata to verified UTC compressed shards")
+    archive.add_argument("--data-root", type=Path, help="defaults to LOCALAPPDATA/orca-ops")
+    archive.add_argument("--json", action="store_true")
+    replay = sub.add_parser("replay", help="verify archived replay inputs and version availability")
+    replay.add_argument("--data-root", type=Path, help="defaults to LOCALAPPDATA/orca-ops")
+    replay.add_argument("--start", required=True, help="inclusive ISO timestamp")
+    replay.add_argument("--end", required=True, help="exclusive ISO timestamp")
+    replay.add_argument("--current-version", action="store_true", help="explicitly select current metric code")
+    replay.add_argument("--json", action="store_true")
     return parser
 
 
@@ -159,7 +169,23 @@ def _project_report_model(raw: dict[str, Any]) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     config_dir = args.config_dir
+    explicit_db = args.db is not None
     try:
+        if args.command == "archive":
+            root = prepare_data_root(args.data_root or default_data_root())
+            ledger = args.db or root / "data" / "ledger.sqlite"
+            result = archive_eligible(ledger, config_dir, root / "data" / "archive")
+            _emit(result, args.json)
+            return 0
+        if args.command == "replay":
+            root = args.data_root or default_data_root()
+            result = replay_preflight(root / "data" / "archive", start=args.start, end=args.end,
+                                      current_version=args.current_version, executable_commit=_git_head())
+            _emit(result, args.json)
+            return 0 if result.get("status") == "ready" else 2
+        args.db = args.db or default_ledger_path()
+        if args.command in {"collect", "reconcile", "evaluate"} and not explicit_db and __import__("os").environ.get("LOCALAPPDATA"):
+            prepare_data_root(default_data_root())
         if args.command == "doctor":
             plans = load_plans(config_dir / "plans.toml")
             metrics = load_metrics(config_dir / "metrics.toml")
@@ -348,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
             markdown = render(model)
             _emit({"markdown": markdown, "model": model} if args.json else markdown, args.json)
             return 0
-    except (ConfigError, MetricError, RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+    except (ArchiveError, ConfigError, MetricError, RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"orca-ops: {exc}", file=sys.stderr)
         return 2
     except Exception:
@@ -367,6 +393,14 @@ def _validate_time(value: str) -> str:
         return parsed.isoformat()
     except ValueError:
         raise ValueError("timestamp is not a valid ISO time") from None
+
+
+def _git_head() -> str | None:
+    import subprocess
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
 def _collection_summary(db: sqlite3.Connection | None) -> dict[str, Any]:
