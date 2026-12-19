@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import re
 import shutil
 import subprocess
 import unicodedata
@@ -20,7 +21,11 @@ FIELDS_RUN: tuple[str, ...] = (
 )
 FIELDS_RUN_CONTEXT = ("kind", "repoId", "hostId")
 FIELDS_STARTED_BY = ("sessionId",)
-FIELDS_OUTPUT_SNAPSHOT = ("format", "capturedAt", "truncated", "dayDataRead", "deliveryComplete")
+FIELDS_OUTPUT_SNAPSHOT = (
+    "format", "capturedAt", "truncated", "dayDataRead", "deliveryComplete",
+    "dayDataReadReason", "deliveryCompleteReason", "testSuitePassed", "testedCommit",
+)
+RESULT_REASON_VALUES = {"none", "not_emitted", "invalid_value", "invalid_output", "producer_failed", "not_applicable"}
 FIELDS_PRECHECK = ("exitCode", "timedOut", "durationMs")
 FIELDS_ERROR = ("code", "type", "status", "name")
 FIELDS_USAGE = (
@@ -84,8 +89,8 @@ def _project_nested(record: Any, allowed: tuple[str, ...]) -> dict[str, Any] | N
     return {key: record[key] for key in allowed if key in record}
 
 
-def _delivery_facts_from_content(content: Any) -> dict[str, bool] | None:
-    """Accept only a complete, exact JSON object of the two delivery booleans."""
+def _structured_facts_from_content(content: Any) -> dict[str, Any] | None:
+    """Accept only one of the closed, exact JSON result contracts."""
     if not isinstance(content, str):
         return None
 
@@ -104,10 +109,21 @@ def _delivery_facts_from_content(content: Any) -> dict[str, bool] | None:
         value = json.loads(content, object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (json.JSONDecodeError, ValueError):
         return None
-    if (type(value) is not dict or set(value) != {"dayDataRead", "deliveryComplete"} or
-            any(type(value[key]) is not bool for key in value)):
+    if type(value) is not dict:
         return None
-    return value
+    if set(value) == {"dayDataRead", "deliveryComplete"}:
+        return value if all(type(value[key]) is bool for key in value) else None
+    extended = {"dayDataRead", "deliveryComplete", "dayDataReadReason", "deliveryCompleteReason"}
+    if (set(value) == extended and
+            all(type(value[key]) is bool for key in ("dayDataRead", "deliveryComplete")) and
+            all(type(value[key]) is str and value[key] in RESULT_REASON_VALUES
+                for key in ("dayDataReadReason", "deliveryCompleteReason"))):
+        return value
+    if (set(value) == {"testSuitePassed", "testedCommit"} and
+            type(value["testSuitePassed"]) is bool and type(value["testedCommit"]) is str and
+            re.fullmatch(r"[0-9a-f]{40}", value["testedCommit"])):
+        return value
+    return None
 
 
 def project_run(record: dict[str, Any]) -> dict[str, Any]:
@@ -121,18 +137,40 @@ def project_run(record: dict[str, Any]) -> dict[str, Any]:
             projected[key] = _project_nested(record[key], allowed)
     source_snapshot = record.get("outputSnapshot")
     if isinstance(source_snapshot, dict):
-        delivery_facts = _delivery_facts_from_content(source_snapshot.get("content"))
+        structured_facts = _structured_facts_from_content(source_snapshot.get("content"))
         # These facts are closed booleans. Invalid native values are missing evidence,
         # not false evidence and must not shadow a valid exact JSON bridge.
         snapshot = projected.get("outputSnapshot")
         if isinstance(snapshot, dict):
-            for key in ("dayDataRead", "deliveryComplete"):
+            for key in ("dayDataRead", "deliveryComplete", "testSuitePassed"):
                 if key in snapshot and type(snapshot[key]) is not bool:
                     snapshot.pop(key)
-        if delivery_facts is not None:
+            for key in ("dayDataReadReason", "deliveryCompleteReason"):
+                if key in snapshot and (type(snapshot[key]) is not str or snapshot[key] not in RESULT_REASON_VALUES):
+                    snapshot.pop(key)
+            if ("testedCommit" in snapshot and
+                    (type(snapshot["testedCommit"]) is not str or
+                     not re.fullmatch(r"[0-9a-f]{40}", snapshot["testedCommit"]))):
+                snapshot.pop("testedCommit")
+        if structured_facts is not None:
             snapshot = projected.setdefault("outputSnapshot", {})
-            for key, value in delivery_facts.items():
+            for key, value in structured_facts.items():
                 snapshot.setdefault(key, value)
+        snapshot = projected.setdefault("outputSnapshot", {})
+        for field, reason_field in (("dayDataRead", "dayDataReadReason"),
+                                    ("deliveryComplete", "deliveryCompleteReason")):
+            if type(snapshot.get(field)) is bool:
+                snapshot.setdefault(reason_field, "none")
+            elif reason_field not in snapshot:
+                if field in source_snapshot and type(source_snapshot[field]) is not bool:
+                    reason = "invalid_value"
+                elif source_snapshot.get("content") is not None:
+                    reason = "invalid_output"
+                elif record.get("status") == "failed" or record.get("error"):
+                    reason = "producer_failed"
+                else:
+                    reason = "not_emitted"
+                snapshot[reason_field] = reason
     for key in ("providerSessionId", "attribution"):
         if key in record and record[key] is not None:
             raw = json.dumps(record[key], sort_keys=True, separators=(",", ":")).encode("utf-8")

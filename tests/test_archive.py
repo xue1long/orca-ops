@@ -320,7 +320,7 @@ def test_t02_json_content_bridge_archives_only_boolean_projection(tmp_path, caps
         "id": "bridge-archive-run", "automationId": "a87c384f-8137-4c31-bac7-71e76963b2de",
         "scheduledFor": "2020-01-02T01:00:00Z", "startedAt": "2020-01-02T01:01:00Z",
         "status": "completed", "trigger": "scheduled",
-        "outputSnapshot": {"truncated": False,
+        "outputSnapshot": {"truncated": False, "testSuitePassed": True, "testedCommit": "a" * 40,
                             "content": '{"dayDataRead":false,"deliveryComplete":false}'},
     }
     projected = project_run(raw_run)
@@ -332,6 +332,10 @@ def test_t02_json_content_bridge_archives_only_boolean_projection(tmp_path, caps
     saved = json.loads(rows(db, "observations")[0]["payload_json"])
     assert saved["outputSnapshot"]["dayDataRead"] is False
     assert saved["outputSnapshot"]["deliveryComplete"] is False
+    assert saved["outputSnapshot"]["testSuitePassed"] is True
+    assert saved["outputSnapshot"]["testedCommit"] == "a" * 40
+    assert saved["outputSnapshot"]["dayDataReadReason"] == "none"
+    assert saved["outputSnapshot"]["deliveryCompleteReason"] == "none"
     assert "content" not in saved["outputSnapshot"]
     db.close()
 
@@ -340,6 +344,10 @@ def test_t02_json_content_bridge_archives_only_boolean_projection(tmp_path, caps
     archived = gzip.decompress((data_root / "data" / "archive" / "2020-01-02.jsonl.gz").read_bytes()).decode()
     assert '\\"dayDataRead\\":false' in archived
     assert '\\"deliveryComplete\\":false' in archived
+    assert '\\"testSuitePassed\\":true' in archived
+    assert '\\"testedCommit\\":\\"' + ("a" * 40) + '\\"' in archived
+    assert '\\"dayDataReadReason\\":\\"none\\"' in archived
+    assert '\\"deliveryCompleteReason\\":\\"none\\"' in archived
     assert "content" not in archived
 
 

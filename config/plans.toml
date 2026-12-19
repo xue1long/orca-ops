@@ -10,6 +10,15 @@ grace_minutes = 5
 acceptance_predicate_ref = "baseline:A01:confirmed-scheduled-trigger-v1"
 
 [[plan]]
+automation_id = "7bc31672-4a76-42de-8836-1245054e594e"
+schedule_revision = 1
+rrule = "FREQ=DAILY;BYHOUR=3;BYMINUTE=0"
+timezone = "Asia/Shanghai"
+workspace_mode = "existing"
+grace_minutes = 5
+acceptance_predicate_ref = "config:AC-QA-MAIN-TESTS-01"
+
+[[plan]]
 automation_id = "897afe1e-0066-441c-a45f-c74d3a7382ce"
 schedule_revision = 1
 rrule = "FREQ=DAILY;BYHOUR=3;BYMINUTE=7"

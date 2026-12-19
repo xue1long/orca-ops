@@ -358,19 +358,37 @@ def main(argv: list[str] | None = None) -> int:
                     daily_runs.append(run)
             facts = {"dayDataRead": {"true": 0, "false": 0, "not_run": 0},
                      "deliveryComplete": {"true": 0, "false": 0, "not_run": 0}}
+            reason_counts = {key: {} for key in facts}
+            not_run_patterns = {"both": 0, "day_data_read_only": 0,
+                                "delivery_complete_only": 0, "neither": 0}
             for run in daily_runs:
                 snapshot = run.get("outputSnapshot")
                 snapshot = snapshot if isinstance(snapshot, dict) else {}
+                missing = []
                 for key in facts:
                     value = snapshot.get(key)
                     facts[key]["true" if value is True else "false" if value is False else "not_run"] += 1
+                    if type(value) is not bool:
+                        reason_key = "dayDataReadReason" if key == "dayDataRead" else "deliveryCompleteReason"
+                        reason = snapshot.get(reason_key, "not_emitted")
+                        reason_counts[key][reason] = reason_counts[key].get(reason, 0) + 1
+                    if type(value) is not bool:
+                        missing.append(key)
+                pattern = ("both" if len(missing) == 2 else
+                           "day_data_read_only" if missing == ["dayDataRead"] else
+                           "delivery_complete_only" if missing == ["deliveryComplete"] else
+                           "neither")
+                not_run_patterns[pattern] += 1
             day = local_today.isoformat()
             markdown = (f"# pilot-hourly 当日日报\n\n"
                         f"- 日期：{day} ({plan['timezone']})\n"
                         f"- 当日 runs：{len(daily_runs)}\n"
                         f"- 无法按时间归属的 runs：{unassigned_runs}\n"
                         f"- dayDataRead：true {facts['dayDataRead']['true']} / false {facts['dayDataRead']['false']} / NOT_RUN {facts['dayDataRead']['not_run']}\n"
-                        f"- deliveryComplete：true {facts['deliveryComplete']['true']} / false {facts['deliveryComplete']['false']} / NOT_RUN {facts['deliveryComplete']['not_run']}\n")
+                        f"- deliveryComplete：true {facts['deliveryComplete']['true']} / false {facts['deliveryComplete']['false']} / NOT_RUN {facts['deliveryComplete']['not_run']}\n"
+                        f"- NOT_RUN 组合：两项均无有效布尔值 {not_run_patterns['both']}；仅 dayDataRead 缺少 {not_run_patterns['day_data_read_only']}；仅 deliveryComplete 缺少 {not_run_patterns['delivery_complete_only']}；两项均有值 {not_run_patterns['neither']}\n"
+                        f"- NOT_RUN 原因：dayDataRead {json.dumps(reason_counts['dayDataRead'], ensure_ascii=False, sort_keys=True)}；deliveryComplete {json.dumps(reason_counts['deliveryComplete'], ensure_ascii=False, sort_keys=True)}\n"
+                        f"- 说明：原因仅使用受限枚举；历史记录无原因时归为 not_emitted。\n")
             report_path = args.report_dir / f"pilot-hourly-{day}.md"
             # Persist only adapter-projected records. Stable run IDs make repeat reads
             # idempotent in the existing observations ledger.
@@ -387,7 +405,9 @@ def main(argv: list[str] | None = None) -> int:
             result = {"status": "complete" if complete else "partial",
                       "date": day, "timezone": plan["timezone"], "runs": len(daily_runs),
                       "unassigned_runs": unassigned_runs,
-                      "observations_upserted": written, "report": str(report_path),
+                      "observations_upserted": written, "not_run_patterns": not_run_patterns,
+                      "not_run_reasons": reason_counts,
+                      "report": str(report_path),
                       "truncated": bool(collected_runs.truncated), **facts}
             _emit(result, args.json)
             return 0 if complete else 2

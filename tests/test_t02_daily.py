@@ -46,6 +46,38 @@ def test_project_run_only_keeps_exact_delivery_booleans_and_drops_body():
     assert sentinel not in json.dumps(private_only)
 
 
+def test_project_run_accepts_only_closed_test_suite_result_contract():
+    commit = "a" * 40
+    projected = project_run({"id": "qa-run", "outputSnapshot": {
+        "content": json.dumps({"testSuitePassed": True, "testedCommit": commit})}})
+    assert projected["outputSnapshot"]["testSuitePassed"] is True
+    assert projected["outputSnapshot"]["testedCommit"] == commit
+    assert "content" not in projected["outputSnapshot"]
+
+    malformed = project_run({"id": "qa-run-invalid", "outputSnapshot": {
+        "content": json.dumps({"testSuitePassed": True, "testedCommit": commit, "note": "BODY_SENTINEL"})}})
+    assert "testSuitePassed" not in malformed.get("outputSnapshot", {})
+    assert "testedCommit" not in malformed.get("outputSnapshot", {})
+    assert "BODY_SENTINEL" not in json.dumps(malformed)
+
+
+def test_project_run_reason_enums_are_closed_and_legacy_absence_is_explained():
+    projected = project_run({"id": "legacy-missing", "outputSnapshot": {"truncated": False}})
+    assert projected["outputSnapshot"]["dayDataReadReason"] == "not_emitted"
+    assert projected["outputSnapshot"]["deliveryCompleteReason"] == "not_emitted"
+    raw = {"id": "reason-bridge", "outputSnapshot": {"content": json.dumps({
+        "dayDataRead": False, "deliveryComplete": True,
+        "dayDataReadReason": "producer_failed", "deliveryCompleteReason": "none"})}}
+    got = project_run(raw)["outputSnapshot"]
+    assert got["dayDataRead"] is False and got["dayDataReadReason"] == "producer_failed"
+    assert got["deliveryComplete"] is True and got["deliveryCompleteReason"] == "none"
+    invalid = project_run({"id": "bad-reason", "outputSnapshot": {"content": json.dumps({
+        "dayDataRead": True, "deliveryComplete": True,
+        "dayDataReadReason": "private free text", "deliveryCompleteReason": "none"})}})
+    assert invalid["outputSnapshot"]["dayDataReadReason"] == "invalid_output"
+    assert "private free text" not in json.dumps(invalid)
+
+
 @pytest.fixture
 def pilot_cli(monkeypatch, tmp_path):
     monkeypatch.setattr(cli_module, "datetime", FixedDateTime)
@@ -85,6 +117,12 @@ def test_pilot_daily_today_window_idempotency_privacy_and_archive(pilot_cli, mon
     assert first_result["unassigned_runs"] == 0
     assert first_result["dayDataRead"] == {"true": 1, "false": 1, "not_run": 1}
     assert first_result["deliveryComplete"] == {"true": 1, "false": 0, "not_run": 2}
+    assert first_result["not_run_patterns"] == {
+        "both": 1, "day_data_read_only": 0,
+        "delivery_complete_only": 1, "neither": 1}
+    assert first_result["not_run_reasons"] == {
+        "dayDataRead": {"invalid_output": 1},
+        "deliveryComplete": {"invalid_output": 1, "invalid_value": 1}}
     assert main(args) == 0
     second_result = json.loads(capsys.readouterr().out)
     assert second_result["observations_upserted"] == 3
@@ -94,6 +132,10 @@ def test_pilot_daily_today_window_idempotency_privacy_and_archive(pilot_cli, mon
     assert len(saved) == 3
     encoded = json.dumps(saved) + report_dir.joinpath("pilot-hourly-2026-12-19" + MD_SUFFIX).read_text(encoding="utf-8")
     assert sentinel not in encoded and '"content"' not in encoded
+    report_text = report_dir.joinpath("pilot-hourly-2026-12-19" + MD_SUFFIX).read_text(encoding="utf-8")
+    assert "两项均无有效布尔值 1" in report_text
+    assert "仅 deliveryComplete 缺少 1" in report_text
+    assert '"invalid_output": 1' in report_text and '"invalid_value": 1' in report_text
 
     monkeypatch.setattr(archive_module, "_windows_acl_snapshot", lambda _path: {
         "currentSid": "S-1-5-21-1", "ownerSid": "S-1-5-21-1", "protected": True,

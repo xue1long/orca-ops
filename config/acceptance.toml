@@ -12,3 +12,14 @@ checks = [
   { id = "delivery-complete", method = "field_eq", field = "outputSnapshot.deliveryComplete", value = true },
   { id = "no-error", method = "field_falsy", field = "error" },
 ]
+
+[[acceptance]]
+id = "AC-QA-MAIN-TESTS-01"
+version = 1
+applies_to = { automation_id = "7bc31672-4a76-42de-8836-1245054e594e" }
+on_missing_field = "NOT_RUN"
+checks = [
+  { id = "status-completed", method = "field_eq", field = "status", value = "completed" },
+  { id = "test-suite-passed", method = "field_eq", field = "outputSnapshot.testSuitePassed", value = true },
+  { id = "no-error", method = "field_falsy", field = "error" },
+]
