@@ -59,10 +59,12 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
             acceptance = item.get("verdict", item.get("acceptance_verdict", "unknown"))
             if execution == "PASS": exec_pass += 1
             if acceptance == "PASS": accept_pass += 1
-            if execution == "unknown" or acceptance in {"unknown", "NOT_RUN"}: unknown += 1
+            if execution == "unknown": unknown += 1
             item["execution_result"] = execution
             item["acceptance_result"] = acceptance
-        n = sum(item.get("execution_result") == "PASS" and item.get("acceptance_result") == "PASS" for item in relevant)
+        n = sum(item.get("status") == "fired"
+                and item.get("execution_result") == "PASS"
+                and item.get("acceptance_result") == "PASS" for item in relevant)
         exclusions = []
     elif metric_id == "A02":
         relevant = [item for item in in_window if item.get("status") == "fired"]
@@ -134,4 +136,5 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
             "execution_pass_count": sum(item.get("execution_result") == "PASS" for item in relevant) if metric_id == "A06" else 0,
             "acceptance_pass_count": sum(item.get("acceptance_result") == "PASS" for item in relevant) if metric_id == "A06" else 0,
             "execution_fail_count": sum(item.get("execution_result") == "FAIL" for item in relevant) if metric_id == "A06" else 0,
-            "acceptance_not_pass_count": sum(item.get("acceptance_result") != "PASS" for item in relevant) if metric_id == "A06" else 0}
+            "acceptance_not_pass_count": sum(item.get("acceptance_result") not in {"PASS", "NOT_RUN"} for item in relevant) if metric_id == "A06" else 0,
+            "acceptance_not_run_count": sum(item.get("acceptance_result") == "NOT_RUN" for item in relevant) if metric_id == "A06" else 0}

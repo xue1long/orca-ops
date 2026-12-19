@@ -253,6 +253,8 @@ def _safe_report_value(key: str, value: Any) -> Any | None:
         return value if re.fullmatch(r"(?:\d+(?:\.\d+)?%|N/A)", value) else None
     if key in {"quality", "status", "occurrence_kind", "method", "result", "exclusion_reason"}:
         choices = CLOSED_ENUMS.get(key, set()) | {"fresh", "missing", "truncated", "n/d", "ok", "error", "fired", "missed", "expected", "manual", "scheduled", "retry", "pending_or_in_grace"}
+        if key == "result" and re.fullmatch(r"(?:PASS=\d+, FAIL=\d+, UNKNOWN=\d+|PASS=\d+, NOT_PASS=\d+, NOT_RUN=\d+)", value):
+            return value
         return value if value in choices else None
     if key in {"metric_id", "metric_version", "automation_id", "evidence_ref", "check_id"}:
         return value if ID_RE.fullmatch(value) else None
@@ -437,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.metric == "A06":
                 metric["checks"] = [
                     {"check_id": "execution", "method": "raw_run_status_and_start_evidence", "result": f"PASS={metric['execution_pass_count']}, FAIL={metric['execution_fail_count']}, UNKNOWN={metric['unknown_count']}"},
-                    {"check_id": "acceptance", "method": "versioned_acceptance_predicate", "result": f"PASS={metric['acceptance_pass_count']}, NOT_PASS={metric['acceptance_not_pass_count']}"},
+                    {"check_id": "acceptance", "method": "versioned_acceptance_predicate", "result": f"PASS={metric['acceptance_pass_count']}, NOT_PASS={metric['acceptance_not_pass_count']}, NOT_RUN={metric['acceptance_not_run_count']}"},
                 ] + metric["checks"]
             previous = [item for item in rows(db, "metric_results")
                         if item["metric_id"] == args.metric and item["window"] == window]

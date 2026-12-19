@@ -818,6 +818,7 @@ def test_a06_cli_joint_conditions_and_unknowns_from_real_ledger(tmp_path, capsys
         ("acceptance-fail", "fired", "completed", True, True),
         ("no-start", "fired", "completed", False, False),
         ("unknown", "unknown", None, False, False),
+        ("missed-with-run", "missed", "completed", True, False),
     ]
     occs, runs = [], []
     for key, state, run_status, started, bad_acceptance in rows:
@@ -835,13 +836,40 @@ def test_a06_cli_joint_conditions_and_unknowns_from_real_ledger(tmp_path, capsys
     cfg.joinpath("metrics.toml").write_text((ROOT / "config/metrics.toml").read_text(encoding="utf-8"), encoding="utf-8")
     cfg.joinpath("acceptance.toml").write_text('''version = "1.0"\n[[acceptance]]\nid = "test"\nversion = 1\napplies_to = { automation_id = "a1" }\non_missing_field = "NOT_RUN"\nchecks = [\n { id = "status", method = "field_eq", field = "status", value = "completed" },\n { id = "snapshot", method = "field_eq", field = "outputSnapshot.truncated", value = false },\n { id = "error", method = "field_falsy", field = "error" },\n]\n''', encoding="utf-8")
     got = _run_cli_metric(db_path, "A06", capsys, cfg)
-    assert (got["n"], got["d"], got["unknown_count"]) == (1, 5, 3)
-    assert got["execution_pass_count"] == 2 and got["execution_fail_count"] == 0
-    assert got["acceptance_pass_count"] == 2
+    assert (got["n"], got["d"], got["unknown_count"]) == (1, 6, 3)
+    assert got["execution_pass_count"] == 3 and got["execution_fail_count"] == 0
+    assert got["acceptance_pass_count"] == 3 and got["acceptance_not_run_count"] == 1
     assert {x["check_id"] for x in got["checks"]} >= {"execution", "acceptance"}
     assert main(["--db", str(db_path), "report"]) == 0
     report = capsys.readouterr().out
-    assert "### A06" in report and "execution: PASS=2, FAIL=0, UNKNOWN=3" in report and "acceptance: PASS=2, NOT_PASS=3" in report
+    assert "### A06" in report and "execution: PASS=3, FAIL=0, UNKNOWN=3" in report and "acceptance: PASS=3, NOT_PASS=2, NOT_RUN=1" in report
+
+
+def test_a06_cli_failed_execution_and_missing_acceptance_stay_separate(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    upsert_occurrences(db, [{"occurrence_key": "failed-slot", "automation_id": "a1", "schedule_revision": "1",
+        "scheduled_at": "2026-12-19T09:00:00+00:00", "due_at": "2026-12-19T09:00:00+00:00",
+        "timezone": "UTC", "occurrence_kind": "scheduled", "status": "fired", "occurred_at": "2026-12-19T09:01:00+00:00",
+        "evidence_ref": "run:failed", "late": 0, "grace_until": "2026-12-19T09:05:00+00:00", "pending": 0, "planned": 1}])
+    upsert_observations(db, [{"id": "failed", "automationId": "a1", "source_id": "run:failed",
+        "observed_at": "2026-12-19T09:02:00Z", "status": "failed", "trigger": "scheduled",
+        "startedAt": "2026-12-19T09:01:00Z"}])
+    db.close()
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    cfg.joinpath("metrics.toml").write_text((ROOT / "config/metrics.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    cfg.joinpath("acceptance.toml").write_text('version = "1.0"\nacceptance = []\n', encoding="utf-8")
+
+    got = _run_cli_metric(db_path, "A06", capsys, cfg)
+    assert (got["n"], got["d"], got["execution_fail_count"], got["unknown_count"], got["acceptance_not_run_count"]) == (0, 1, 1, 0, 1)
+    assert {item["result"] for item in got["checks"] if item["check_id"] == "execution"} == {"PASS=0, FAIL=1, UNKNOWN=0"}
+    assert {item["result"] for item in got["checks"] if item["check_id"] == "acceptance"} == {"PASS=0, NOT_PASS=0, NOT_RUN=1"}
+
+    assert main(["--db", str(db_path), "report"]) == 0
+    report = capsys.readouterr().out
+    assert "execution: PASS=0, FAIL=1, UNKNOWN=0" in report
+    assert "acceptance: PASS=0, NOT_PASS=0, NOT_RUN=1" in report
 
 
 def test_a06_zero_denominator(tmp_path):
