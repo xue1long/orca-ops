@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import uuid
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -126,6 +126,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.choices["evaluate"].add_argument("--metric", default="A01")
     sub.choices["evaluate"].add_argument("--window", default=None)
     sub.choices["report"].add_argument("--fixture", type=Path, help="read a synthetic report model JSON without writing")
+    daily = sub.add_parser("pilot-daily", help="collect today's pilot-hourly run metadata and write a local Markdown report")
+    daily.add_argument("--report-dir", type=Path, default=Path("reports"), help="local report directory")
+    daily.add_argument("--json", action="store_true")
     archive = sub.add_parser("archive", help="archive eligible metadata to verified UTC compressed shards")
     archive.add_argument("--data-root", type=Path, help="defaults to LOCALAPPDATA/orca-ops")
     archive.add_argument("--json", action="store_true")
@@ -311,6 +314,84 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"status": "ok", "orca_cli_available": __import__("shutil").which("orca") is not None,
                    "required_sources": 1, "coverage": coverage, "plan_count": len(plans), "metric_ids": sorted(metrics)}, args.json)
             return 0
+        if args.command == "pilot-daily":
+            plans = load_plans(config_dir / "plans.toml")
+            # T02 is intentionally scoped to the configured hourly pilot only.
+            pilot_id = "a87c384f-8137-4c31-bac7-71e76963b2de"
+            plan = next((item for item in plans if item["automation_id"] == pilot_id), None)
+            if plan is None:
+                raise ConfigError("pilot-hourly is not present in plans.toml")
+            tz = ZoneInfo(plan["timezone"])
+            local_today = datetime.now(tz).date()
+            start = datetime.combine(local_today, datetime.min.time(), tzinfo=tz)
+            end = datetime.combine(local_today + timedelta(days=1), datetime.min.time(), tzinfo=tz)
+            try:
+                collected_runs = collect_runs(pilot_id)
+            except RuntimeError:
+                failed_at = datetime.now(timezone.utc).isoformat()
+                db = init_db(args.db)
+                try:
+                    append_collection_attempts(db, [{"attempt_id": str(uuid.uuid4()),
+                        "automation_id": pilot_id, "observed_at": failed_at,
+                        "complete": False, "truncated": True, "failed": True}])
+                finally:
+                    db.close()
+                _emit({"status": "partial", "date": local_today.isoformat(),
+                       "timezone": plan["timezone"], "collection_failed": True}, args.json)
+                return 2
+            daily_runs = []
+            for run in collected_runs:
+                # Run start is the observed event time; malformed or absent timestamps
+                # cannot be assigned to today's window.
+                stamp = run.get("startedAt")
+                if not isinstance(stamp, str):
+                    continue
+                try:
+                    parsed_stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if parsed_stamp.tzinfo is None:
+                    continue
+                instant = parsed_stamp.astimezone(tz)
+                if start <= instant < end:
+                    run_id = str(run.get("id") or uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(run, sort_keys=True)))
+                    run["id"] = run_id
+                    run["automationId"] = pilot_id
+                    run["source_id"] = f"run:{run_id}"
+                    run["observed_at"] = datetime.now(timezone.utc).isoformat()
+                    daily_runs.append(run)
+            facts = {"dayDataRead": {"true": 0, "false": 0, "not_run": 0},
+                     "deliveryComplete": {"true": 0, "false": 0, "not_run": 0}}
+            for run in daily_runs:
+                snapshot = run.get("outputSnapshot")
+                snapshot = snapshot if isinstance(snapshot, dict) else {}
+                for key in facts:
+                    value = snapshot.get(key)
+                    facts[key]["true" if value is True else "false" if value is False else "not_run"] += 1
+            day = local_today.isoformat()
+            markdown = (f"# pilot-hourly 当日日报\n\n"
+                        f"- 日期：{day} ({plan['timezone']})\n"
+                        f"- 当日 runs：{len(daily_runs)}\n"
+                        f"- dayDataRead：true {facts['dayDataRead']['true']} / false {facts['dayDataRead']['false']} / NOT_RUN {facts['dayDataRead']['not_run']}\n"
+                        f"- deliveryComplete：true {facts['deliveryComplete']['true']} / false {facts['deliveryComplete']['false']} / NOT_RUN {facts['deliveryComplete']['not_run']}\n")
+            report_path = args.report_dir / f"pilot-hourly-{day}.md"
+            # Persist only adapter-projected records. Stable run IDs make repeat reads
+            # idempotent in the existing observations ledger.
+            db = init_db(args.db)
+            try:
+                written = upsert_observations(db, daily_runs)
+            finally:
+                db.close()
+            args.report_dir.mkdir(parents=True, exist_ok=True)
+            staged = report_path.with_name(report_path.name + ".tmp")
+            staged.write_text(markdown, encoding="utf-8")
+            staged.replace(report_path)
+            result = {"status": "complete" if not collected_runs.truncated else "partial",
+                      "date": day, "timezone": plan["timezone"], "runs": len(daily_runs),
+                      "observations_upserted": written, "report": str(report_path),
+                      "truncated": bool(collected_runs.truncated), **facts}
+            _emit(result, args.json)
+            return 0 if not collected_runs.truncated else 2
         if args.command == "collect":
             plans = load_plans(config_dir / "plans.toml")
             try:
