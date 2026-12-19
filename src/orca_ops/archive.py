@@ -77,7 +77,7 @@ def _windows_acl_snapshot(path: Path) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
-def _validate_windows_acl(path: Path) -> None:
+def _validate_windows_acl(path: Path, *, kind: str = "data path") -> None:
     try:
         acl = _windows_acl_snapshot(path)
         allowed = {acl["currentSid"], "S-1-5-18", "S-1-5-32-544"}
@@ -86,11 +86,11 @@ def _validate_windows_acl(path: Path) -> None:
                 any(entry.get("sid") not in allowed or entry.get("inherited") or entry.get("type") != "Allow"
                     or entry.get("rights") != 0x1F01FF for entry in entries) or
                 {entry.get("sid") for entry in entries} != allowed):
-            raise ArchiveError("data directory ACL is not restricted to the current user, SYSTEM, and Administrators")
+            raise ArchiveError(f"{kind} ACL is not restricted to the current user, SYSTEM, and Administrators")
     except ArchiveError:
         raise
     except Exception:
-        raise ArchiveError("could not verify data directory ACL; operation stopped") from None
+        raise ArchiveError(f"could not verify {kind} ACL; operation stopped") from None
 
 
 def _canonical_directory(path: Path, *, allow_missing: bool) -> Path:
@@ -285,6 +285,8 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
     prior_shards = []
     if manifest_path.exists():
         _reject_reparse(manifest_path)
+        if os.name == "nt":
+            _validate_windows_acl(manifest_path, kind="archive manifest file")
         try:
             old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if not isinstance(old_manifest, dict) or old_manifest.get("contract_version") != CONTRACT_VERSION or not isinstance(old_manifest.get("shards"), list):
@@ -302,6 +304,8 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
         destination = archive_dir / name
         if destination.exists():
             _reject_reparse(destination)
+            if os.name == "nt":
+                _validate_windows_acl(destination, kind="archive shard file")
             try:
                 with gzip.open(destination, "rb") as stream:
                     existing = json.loads(stream.read(256 * 1024 * 1024 + 1))
@@ -377,6 +381,8 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
     manifest_path = root / "manifest-v1.json"
     if manifest_path.exists():
         _reject_reparse(manifest_path)
+        if os.name == "nt":
+            _validate_windows_acl(manifest_path, kind="archive manifest file")
     if not manifest_path.exists():
         return {"status": "incomplete_inputs", "missing": ["manifest-v1.json"], "successful": False}
     try:
@@ -388,7 +394,15 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
     if manifest.get("contract_version") != CONTRACT_VERSION:
         return {"status": "unavailable_version", "contract_version": manifest.get("contract_version"), "successful": False}
     wanted = {d.strftime("%Y-%m-%d") for d in _days(start_dt, end_dt)}
-    entries = {item.get("utc_day"): item for item in manifest.get("shards", []) if isinstance(item, dict)}
+    entries = {}
+    for item in manifest["shards"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("utc_day"), str) or
+                not isinstance(item.get("shard"), str) or not isinstance(item.get("sha256"), str) or
+                not isinstance(item.get("compressed_sha256"), str) or
+                not isinstance(item.get("row_count"), int) or isinstance(item.get("row_count"), bool) or
+                not isinstance(item.get("source_commit"), str) or item["utc_day"] in entries):
+            return {"status": "integrity_failed", "missing": [], "successful": False}
+        entries[item["utc_day"]] = item
     missing, integrity = [], []
     source_commits = set()
     for day in sorted(wanted):
@@ -406,6 +420,8 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
             missing.append(day)
             continue
         try:
+            if os.name == "nt":
+                _validate_windows_acl(path, kind="archive shard file")
             compressed = path.read_bytes()
             if len(compressed) > 512 * 1024 * 1024:
                 integrity.append(day)

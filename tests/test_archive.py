@@ -26,7 +26,7 @@ def mocked_restricted_windows_acl(monkeypatch):
         "currentSid": current, "ownerSid": current, "protected": True,
         "access": [{"sid": sid, "inherited": False, "type": "Allow", "rights": 0x1F01FF}
                    for sid in (current, system, admins)]})
-    monkeypatch.setattr(archive_module, "_validate_windows_acl", lambda _path: None)
+    monkeypatch.setattr(archive_module, "_validate_windows_acl", lambda _path, **_kwargs: None)
 
 
 def test_default_ledger_path_uses_per_user_root_when_configured(monkeypatch, tmp_path):
@@ -190,6 +190,14 @@ def test_replay_malformed_json_shape_is_integrity_failure(tmp_path):
     assert result == {"status": "integrity_failed", "missing": [], "successful": False}
 
 
+def test_replay_malformed_shard_entry_is_integrity_failure(tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "manifest-v1.json").write_text(json.dumps({"contract_version": 1, "shards": [7]}), encoding="utf-8")
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z")
+    assert result == {"status": "integrity_failed", "missing": [], "successful": False}
+
+
 def test_reparse_path_is_rejected(tmp_path):
     from orca_ops.archive import _canonical_directory
 
@@ -215,3 +223,16 @@ def test_existing_broad_windows_acl_fails_closed(monkeypatch, tmp_path):
                    for sid in (current, system, admins, broad)]})
     with pytest.raises(ArchiveError, match="ACL is not restricted"):
         _validate_windows_acl(tmp_path)
+
+
+@pytest.mark.parametrize("filename", ["manifest-v1.json", "2020-01-02.jsonl.gz"])
+def test_existing_broad_file_dacl_fails_closed(monkeypatch, tmp_path, filename):
+    file_path = tmp_path / filename
+    file_path.write_bytes(b"fixture")
+    current, system, admins, broad = "S-1-5-21-1", "S-1-5-18", "S-1-5-32-544", "S-1-1-0"
+    monkeypatch.setattr("orca_ops.archive._windows_acl_snapshot", lambda _path: {
+        "currentSid": current, "ownerSid": current, "protected": True,
+        "access": [{"sid": sid, "inherited": False, "type": "Allow", "rights": 0x1F01FF}
+                   for sid in (current, system, admins, broad)]})
+    with pytest.raises(ArchiveError, match="ACL is not restricted"):
+        _validate_windows_acl(file_path, kind="archive file")
