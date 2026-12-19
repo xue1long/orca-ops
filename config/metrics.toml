@@ -45,3 +45,31 @@ missing_rule = "Missing fields use predicate on_missing_field; unknown remains d
 minimum_sample = 1
 threshold = "待指定；基线 §9 开放项"
 owner = "待指定；基线 §9 开放项"
+
+[metrics.A07]
+formula = "unknown planned scheduled occurrences / N_expected"
+version = "1.0"
+definition = "Share of expected scheduled occurrences whose result cannot be confirmed; unknown is counted separately from known failures."
+source_fields = ["expected_occurrences.occurrence_kind", "planned", "pending", "status", "scheduled_at", "evidence_ref"]
+evidence_index = "expected_occurrences.evidence_ref; occurrence_key identifies each denominator occurrence"
+inclusion_rule = "Only planned scheduled occurrences in the selected window whose grace_until has passed (pending=false) enter N_expected; unknown-status occurrences form the numerator. Manual, retry, unplanned, future, and grace-period occurrences are excluded."
+window = "YYYY-MM-DD IANA timezone business-local day; interval converted to UTC for slot membership and storage"
+timezone = "Business timezone declared by the plan; UTC interval boundaries are derived from local midnight"
+missing_rule = "Unknown occurrences are counted in the numerator; missing evidence is never imputed."
+minimum_sample = 1
+threshold = "待指定；基线 §9 开放项"
+owner = "待指定；基线 §9 开放项"
+
+[metrics.A06]
+formula = "planned scheduled occurrences passing trigger, start evidence, completed execution, and versioned acceptance / N_expected"
+version = "1.0"
+definition = "Occurrence-level joint success; execution and acceptance outcomes remain independently visible."
+source_fields = ["expected_occurrences.occurrence_kind", "planned", "pending", "status", "scheduled_at", "observations.status", "observations.startedAt", "observations.dispatchedAt", "observations.launchedAt", "acceptance_predicates.verdict"]
+evidence_index = "expected_occurrences.evidence_ref links occurrence to raw run; occurrence_key identifies denominator slot"
+inclusion_rule = "Planned scheduled occurrences in the selected window whose grace has passed form N_expected. Joint numerator requires occurrence status=fired, raw run status=completed, start evidence, and versioned acceptance verdict PASS."
+window = "YYYY-MM-DD IANA timezone business-local day; interval converted to UTC"
+timezone = "Window IANA timezone converted to UTC"
+missing_rule = "Missing status, start evidence, or predicate result is unknown; only explicit raw status=failed is execution failure."
+minimum_sample = 1
+threshold = "待指定；基线 §9 开放项"
+owner = "待指定；基线 §9 开放项"
