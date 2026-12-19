@@ -20,7 +20,8 @@ def render(report_model: dict[str, Any]) -> str:
         if metric.get("checks"):
             lines.append(f"- Verification checks: {len(metric['checks'])} (NOT_RUN={metric.get('not_run_count', 0)}, BLOCKED={metric.get('blocked_count', 0)})")
             for check in metric["checks"]:
-                lines.append(f"  - {check.get('check_id', 'unknown')}: {check.get('result', 'unknown')} ({check.get('method', 'unknown')})")
+                evidence = ', '.join(check.get('evidence_refs', [])) or 'none'
+                lines.append(f"  - {check.get('check_id', 'unknown')}: {check.get('result', 'unknown')} ({check.get('method', 'unknown')}) evidence={evidence}")
     collection = report_model.get("collection", {})
     if collection:
         lines.append(f"Collection: pages_fetched={collection.get('pages_fetched', 0)}, truncated={str(bool(collection.get('truncated'))).lower()}")
