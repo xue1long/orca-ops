@@ -59,22 +59,87 @@ def prepare_data_root(root: str | Path) -> Path:
 
 
 def _restrict_windows_acl(path: Path) -> None:
-    account = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
-    subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{account}:(OI)(CI)F", "SYSTEM:(OI)(CI)F", "Administrators:(OI)(CI)F"],
+    current_sid = _current_windows_sid()
+    subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{current_sid}:F", "*S-1-5-18:F", "*S-1-5-32-544:F"],
                    capture_output=True, text=True, check=True)
 
 
 def _windows_acl_snapshot(path: Path) -> dict[str, Any]:
-    script = ("$p=$env:ORCA_OPS_ACL_PATH; $a=Get-Acl -LiteralPath $p; "
-              "$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
-              "$x=@($a.Access | ForEach-Object { @{sid=$_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; "
-              "inherited=$_.IsInherited; rights=[int]$_.FileSystemRights; type=$_.AccessControlType.ToString()} }); "
-              "@{owner=$a.Owner; ownerSid=([System.Security.Principal.NTAccount]$a.Owner).Translate([System.Security.Principal.SecurityIdentifier]).Value; "
-              "protected=$a.AreAccessRulesProtected; currentSid=$sid; access=$x} | ConvertTo-Json -Compress -Depth 5")
-    env = dict(os.environ, ORCA_OPS_ACL_PATH=str(path))
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                           capture_output=True, text=True, env=env, check=True)
-    return json.loads(result.stdout)
+    import ctypes
+    from ctypes import wintypes
+
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_info = advapi.GetNamedSecurityInfoW
+    get_info.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    get_info.restype = wintypes.DWORD
+    error = get_info(str(path), 1, 0x1 | 0x4, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor))
+    if error:
+        raise OSError(error, "GetNamedSecurityInfoW failed")
+    try:
+        control = wintypes.DWORD()
+        revision = wintypes.DWORD()
+        if not advapi.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        def sid_string(sid: ctypes.c_void_p) -> str:
+            out = wintypes.LPWSTR()
+            if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(out)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                return out.value
+            finally:
+                kernel.LocalFree(out)
+        class AclSize(ctypes.Structure):
+            _fields_ = [("ace_count", wintypes.DWORD), ("bytes", wintypes.DWORD), ("available", wintypes.DWORD)]
+        size = AclSize()
+        if not advapi.GetAclInformation(dacl, ctypes.byref(size), ctypes.sizeof(size), 2):
+            raise ctypes.WinError(ctypes.get_last_error())
+        access = []
+        for index in range(size.ace_count):
+            ace = ctypes.c_void_p()
+            if not advapi.GetAce(dacl, index, ctypes.byref(ace)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            header = ctypes.cast(ace, ctypes.POINTER(ctypes.c_ubyte * 8)).contents
+            kind, flags = header[0], header[1]
+            mask = int.from_bytes(bytes(header[4:8]), "little")
+            if kind not in (0, 1):
+                access.append({"sid": "unsupported", "inherited": bool(flags & 0x10), "rights": mask, "type": "Unsupported"})
+                continue
+            sid_ptr = ctypes.c_void_p(ace.value + 8)
+            access.append({"sid": sid_string(sid_ptr), "inherited": bool(flags & 0x10), "rights": mask,
+                           "type": "Allow" if kind == 0 else "Deny"})
+        return {"ownerSid": sid_string(owner), "protected": bool(control.value & 0x1000), "currentSid": _current_windows_sid(), "access": access}
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def _current_windows_sid() -> str:
+    import ctypes
+    from ctypes import wintypes
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    token = wintypes.HANDLE()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        needed = wintypes.DWORD()
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(token, 1, buffer, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = ctypes.c_void_p.from_buffer(buffer).value
+        out = wintypes.LPWSTR()
+        if not advapi.ConvertSidToStringSidW(ctypes.c_void_p(sid), ctypes.byref(out)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return out.value
+        finally:
+            kernel.LocalFree(out)
+    finally:
+        kernel.CloseHandle(token)
 
 
 def _validate_windows_acl(path: Path, *, kind: str = "data path") -> None:
@@ -138,17 +203,15 @@ def _validate_existing_layout(root: Path) -> None:
         _validate_directory(path, root)
 
 
-def init_archive_schema(db: sqlite3.Connection) -> None:
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS archive_markers (
+def init_archive_schema(db: sqlite3.Connection, *, commit: bool = True) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS archive_markers (
       marker_id TEXT PRIMARY KEY, contract_version INTEGER NOT NULL,
       shard_name TEXT NOT NULL, archived_at TEXT NOT NULL, cutoff_utc TEXT NOT NULL,
       row_count INTEGER NOT NULL, sha256 TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS archive_contract (
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS archive_contract (
       singleton INTEGER PRIMARY KEY CHECK(singleton=1), contract_version INTEGER NOT NULL
-    );
-    """)
+    )""")
     row = db.execute("SELECT contract_version FROM archive_contract WHERE singleton=1").fetchone()
     if row is None:
         db.execute("INSERT INTO archive_contract(singleton, contract_version) VALUES(1, ?)", (CONTRACT_VERSION,))
@@ -157,7 +220,8 @@ def init_archive_schema(db: sqlite3.Connection) -> None:
     elif row[0] < CONTRACT_VERSION:
         # Contract upgrades must be explicit and compatible. This slice has one additive migration.
         db.execute("UPDATE archive_contract SET contract_version=? WHERE singleton=1", (CONTRACT_VERSION,))
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def _stamp(value: Any) -> datetime:
@@ -250,8 +314,8 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
         return {"status": "ok", "shards": [], "rows_archived": 0, "cutoff_utc": cutoff.isoformat()}
     db = sqlite3.connect(db_path)
     db.row_factory = sqlite3.Row
-    init_archive_schema(db)
     db.execute("BEGIN IMMEDIATE")
+    init_archive_schema(db, commit=False)
     candidates: dict[str, list[dict[str, Any]]] = {}
     ids: dict[str, list[tuple[str, Any]]] = {}
     for table, fields in TABLE_FIELDS.items():
@@ -289,7 +353,9 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
             _validate_windows_acl(manifest_path, kind="archive manifest file")
         try:
             old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if not isinstance(old_manifest, dict) or old_manifest.get("contract_version") != CONTRACT_VERSION or not isinstance(old_manifest.get("shards"), list):
+            if (not isinstance(old_manifest, dict) or old_manifest.get("contract_version") != CONTRACT_VERSION or
+                    not isinstance(old_manifest.get("shards"), list) or
+                    any(not isinstance(item, dict) for item in old_manifest["shards"])):
                 raise ArchiveError("existing manifest requires a compatible contract migration; hot rows retained")
             prior_shards = old_manifest["shards"]
         except (OSError, json.JSONDecodeError):
@@ -329,6 +395,9 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
             with gzip.open(temp_name, "rb") as stream:
                 if stream.read() != data:
                     raise ArchiveError("archive shard integrity verification failed")
+            if os.name == "nt":
+                _restrict_windows_acl(Path(temp_name))
+                _validate_windows_acl(Path(temp_name), kind="new archive shard file")
             os.replace(temp_name, destination)
         finally:
             if os.path.exists(temp_name):
@@ -344,6 +413,9 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
     manifest_data = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
     manifest_tmp = archive_dir / ".manifest-v1.tmp"
     manifest_tmp.write_bytes(manifest_data)
+    if os.name == "nt":
+        _restrict_windows_acl(manifest_tmp)
+        _validate_windows_acl(manifest_tmp, kind="new archive manifest file")
     os.replace(manifest_tmp, manifest_path)
     try:
         for item in marker_rows:
@@ -400,7 +472,8 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
                 not isinstance(item.get("shard"), str) or not isinstance(item.get("sha256"), str) or
                 not isinstance(item.get("compressed_sha256"), str) or
                 not isinstance(item.get("row_count"), int) or isinstance(item.get("row_count"), bool) or
-                not isinstance(item.get("source_commit"), str) or item["utc_day"] in entries):
+                not isinstance(item.get("source_commit"), str) or item["utc_day"] in entries or
+                not _valid_utc_day(item["utc_day"])):
             return {"status": "integrity_failed", "missing": [], "successful": False}
         entries[item["utc_day"]] = item
     missing, integrity = [], []
@@ -468,3 +541,10 @@ def _days(start: datetime, end: datetime):
     while datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc) < end:
         yield datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
         day += timedelta(days=1)
+
+
+def _valid_utc_day(value: str) -> bool:
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d") == value
+    except ValueError:
+        return False

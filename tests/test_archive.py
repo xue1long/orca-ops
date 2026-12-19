@@ -27,6 +27,7 @@ def mocked_restricted_windows_acl(monkeypatch):
         "access": [{"sid": sid, "inherited": False, "type": "Allow", "rights": 0x1F01FF}
                    for sid in (current, system, admins)]})
     monkeypatch.setattr(archive_module, "_validate_windows_acl", lambda _path, **_kwargs: None)
+    monkeypatch.setattr(archive_module, "_restrict_windows_acl", lambda _path: None)
 
 
 def test_default_ledger_path_uses_per_user_root_when_configured(monkeypatch, tmp_path):
@@ -236,3 +237,26 @@ def test_existing_broad_file_dacl_fails_closed(monkeypatch, tmp_path, filename):
                    for sid in (current, system, admins, broad)]})
     with pytest.raises(ArchiveError, match="ACL is not restricted"):
         _validate_windows_acl(file_path, kind="archive file")
+
+
+def test_created_explicit_principal_acl_model_passes_validator(monkeypatch, tmp_path):
+    import orca_ops.archive as archive_module
+
+    current, system, admins = "S-1-5-21-1", "S-1-5-18", "S-1-5-32-544"
+    generated_model = {"currentSid": current, "ownerSid": current, "protected": True,
+                       "access": [{"sid": sid, "inherited": False, "type": "Allow", "rights": 0x1F01FF}
+                                  for sid in (current, system, admins)]}
+    monkeypatch.setattr(archive_module, "_windows_acl_snapshot", lambda _path: generated_model)
+    file_path = tmp_path / "modelled.txt"
+    file_path.write_text("fixture", encoding="utf-8")
+    _validate_windows_acl(file_path)
+
+
+def test_invalid_utc_day_entry_is_integrity_failure(tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    item = {"utc_day": "not-a-day", "shard": "not-a-day.jsonl.gz", "sha256": "x",
+            "compressed_sha256": "y", "row_count": 1, "source_commit": "commit"}
+    (archive / "manifest-v1.json").write_text(json.dumps({"contract_version": 1, "shards": [item]}), encoding="utf-8")
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z")
+    assert result["status"] == "integrity_failed"
