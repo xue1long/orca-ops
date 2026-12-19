@@ -367,6 +367,59 @@ def test_current_replay_preserves_partial_missing_computational_inputs(tmp_path)
     assert result["missing_dependencies"]
 
 
+@pytest.mark.parametrize("corruption", ["missing", "wrong_type"])
+def test_replay_rejects_self_consistent_archive_row_with_invalid_required_source_id(tmp_path, corruption):
+    db_path, _config_dir, archive = _replay_fixture(tmp_path)
+    before = db_path.read_bytes()
+    shard_path = archive / "2020-01-02.jsonl.gz"
+    document = json.loads(gzip.decompress(shard_path.read_bytes()))
+    observation = next(record["value"] for record in document["records"]
+                       if record.get("kind") == "row" and record.get("table") == "observations")
+    if corruption == "missing":
+        del observation["source_id"]
+    else:
+        observation["source_id"] = 17
+    raw = (json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    compressed = gzip.compress(raw, mtime=0)
+    shard_path.write_bytes(compressed)
+    manifest_path = archive / "manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["shards"][0]
+    entry["sha256"] = hashlib.sha256(raw).hexdigest()
+    entry["compressed_sha256"] = hashlib.sha256(compressed).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    result = replay_current(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                           revision="current:malformed-row")
+    assert result["status"] == "integrity_failed" and result["successful"] is False
+    assert db_path.read_bytes() == before
+
+
+def test_replay_keeps_declared_optional_computational_omission_partial(tmp_path):
+    _db_path, _config_dir, archive = _replay_fixture(tmp_path)
+    shard_path = archive / "2020-01-02.jsonl.gz"
+    document = json.loads(gzip.decompress(shard_path.read_bytes()))
+    document["records"].append({"kind": "row", "table": "metric_results", "value": {
+        "result_id": "a" * 64, "metric_id": "A01", "metric_version": "1.0", "n": 1, "d": 1,
+        "status": "n/d", "as_of": "2020-01-02T00:00:00Z", "unknown_count": 0,
+        "supersedes": None, "not_run_count": 0, "blocked_count": 0}})
+    document["missing_dependencies"] = ["metric_results.window"]
+    raw = (json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    compressed = gzip.compress(raw, mtime=0)
+    shard_path.write_bytes(compressed)
+    manifest_path = archive / "manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["shards"][0]
+    entry.update({"sha256": hashlib.sha256(raw).hexdigest(), "compressed_sha256": hashlib.sha256(compressed).hexdigest(),
+                  "row_count": entry["row_count"] + 1, "record_types": sorted(set(entry["record_types"]) | {"metric_results"}),
+                  "missing_dependencies": ["metric_results.window"], "input_completeness": "partial_missing_data"})
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = replay_current(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                           revision="current:partial-row")
+    assert result["status"] == "partial_missing_data" and result["successful"] is False
+    assert result["missing_dependencies"] == ["metric_results.window"]
+
+
 def test_archive_cli_uses_data_root_and_isolates_acl_side_effects(tmp_path, capsys, monkeypatch):
     import orca_ops.archive as archive_module
 

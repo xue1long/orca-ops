@@ -26,6 +26,12 @@ TABLE_FIELDS = {
     "expected_occurrences": ("occurrence_key", "automation_id", "schedule_revision", "scheduled_at", "due_at", "timezone", "occurrence_kind", "status", "occurred_at", "evidence_ref", "late", "grace_until", "pending", "planned", "completeness_observed_at", "completeness_truncated"),
     "metric_results": ("result_id", "metric_id", "metric_version", "window", "n", "d", "exclusions_json", "status", "as_of", "evidence_refs_json", "revision_reason", "supersedes", "unknown_count", "checks_json", "not_run_count", "blocked_count"),
 }
+# Empty metric-result output fields are deliberately excluded by the projection.
+HARMLESS_ARCHIVE_OMISSIONS = {"metric_results": {"exclusions_json", "evidence_refs_json", "checks_json", "revision_reason"}}
+NULLABLE_TABLE_FIELDS = {
+    "expected_occurrences": {"occurred_at", "evidence_ref", "grace_until", "completeness_observed_at", "completeness_truncated"},
+    "metric_results": {"n", "d", "revision_reason", "supersedes"},
+}
 TIME_FIELDS = {"collection_attempts": "observed_at", "observations": "observed_at", "expected_occurrences": "scheduled_at", "metric_results": "as_of"}
 TOP_LEVEL_FIELDS = set(FIELDS_AUTOMATION) | set(FIELDS_RUN) | {"source_id", "observed_at", "collection_truncated", "pages_fetched", "nameTruncated", "workspaceDisplayNameTruncated", "runContext", "startedBy", "outputSnapshot", "precheckResult", "error", "usage", "triggerSummaryHash", "providerSessionIdHash", "attributionHash", "title", "sourceContext"}
 NESTED_FIELDS = {"runContext": {"kind", "repoId", "hostId"}, "startedBy": {"sessionId"}, "outputSnapshot": {"format", "capturedAt", "truncated", "content"}, "precheckResult": {"exitCode", "timedOut", "durationMs"}, "error": {"code", "type", "status", "name", "message"}, "usage": {"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "estimatedCostSource", "status", "provider", "model", "unavailableReason", "providerSessionIdHash", "attributionHash"}}
@@ -832,7 +838,15 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
         row_records = [record for record in records if isinstance(record, dict) and record.get("kind") == "row"] if isinstance(records, list) else []
         if (not isinstance(records, list) or len(row_records) + sum(
                 1 for record in records if isinstance(record, dict) and record.get("kind") == "config") != len(records) or
-                any(record.get("table") not in TABLE_FIELDS for record in row_records)):
+                any(not isinstance(record.get("table"), str) or record.get("table") not in TABLE_FIELDS
+                    for record in row_records)):
+            integrity.append(day)
+            continue
+        doc_missing = doc.get("missing_dependencies") if isinstance(doc, dict) else None
+        declared_missing = set(doc_missing) if isinstance(doc_missing, list) and all(isinstance(item, str) for item in doc_missing) else set()
+        if any(not isinstance(record.get("value"), dict) or
+               not _archived_row_is_valid(record["table"], record["value"], declared_missing)
+               for record in row_records):
             integrity.append(day)
             continue
         actual_types = sorted({record.get("table") for record in row_records})
@@ -909,8 +923,9 @@ def replay_current(archive_dir: str | Path, *, start: str, end: str, metric_id: 
             if not isinstance(record, dict) or record.get("kind") not in {"row", "config"}:
                 return {"status": "integrity_failed", "days": [day], "successful": False}
             if record["kind"] == "row" and (
-                    record.get("table") not in TABLE_FIELDS or not isinstance(record.get("value"), dict) or
-                    set(record["value"]) - set(TABLE_FIELDS[record["table"]])):
+                    not isinstance(record.get("table"), str) or record.get("table") not in TABLE_FIELDS or
+                    not isinstance(record.get("value"), dict) or
+                    not _archived_row_is_valid(record["table"], record["value"], set(entry.get("missing_dependencies", [])))):
                 return {"status": "integrity_failed", "days": [day], "successful": False}
         records.extend(document["records"])
     configs = {record["name"]: record["value"] for record in records if record["kind"] == "config"}
@@ -989,6 +1004,45 @@ def replay_current(archive_dir: str | Path, *, start: str, end: str, metric_id: 
         db.close()
     return {"status": "replayed", "selected_version": "current", "revision": revision,
             "days": checked["days"], "metric": result, "staged_rows": staged_rows, "successful": True}
+
+
+def _archived_row_is_valid(table: str, value: dict[str, Any], missing_dependencies: set[str]) -> bool:
+    """Validate an archived ledger row against its table projection contract."""
+    if table not in TABLE_FIELDS or set(value) - set(TABLE_FIELDS[table]):
+        return False
+    missing_columns = set(TABLE_FIELDS[table]) - set(value)
+    for field in missing_columns:
+        if (field not in HARMLESS_ARCHIVE_OMISSIONS.get(table, set()) and
+                f"{table}.{field}" not in missing_dependencies):
+            return False
+    for field, item in value.items():
+        if item is None:
+            if field not in NULLABLE_TABLE_FIELDS.get(table, set()):
+                return False
+            continue
+        if table == "observations" and field == "payload_json":
+            if not isinstance(item, str):
+                return False
+            try:
+                payload = json.loads(item)
+            except (TypeError, json.JSONDecodeError):
+                return False
+            if not isinstance(payload, dict) or set(payload) - TOP_LEVEL_FIELDS:
+                return False
+            continue
+        if table == "metric_results" and field in {"exclusions_json", "evidence_refs_json", "checks_json"}:
+            if not isinstance(item, str):
+                return False
+            try:
+                json.loads(item)
+            except json.JSONDecodeError:
+                return False
+            return False  # These fields are excluded from the archive projection.
+        if table == "metric_results" and field in {"window", "revision_reason"}:
+            return False  # Free text is represented only by missing_dependencies.
+        if _safe_projected_value(field, item) is None:
+            return False
+    return True
 
 
 def _days(start: datetime, end: datetime):
