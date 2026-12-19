@@ -122,6 +122,13 @@ def project_run(record: dict[str, Any]) -> dict[str, Any]:
     source_snapshot = record.get("outputSnapshot")
     if isinstance(source_snapshot, dict):
         delivery_facts = _delivery_facts_from_content(source_snapshot.get("content"))
+        # These facts are closed booleans. Invalid native values are missing evidence,
+        # not false evidence and must not shadow a valid exact JSON bridge.
+        snapshot = projected.get("outputSnapshot")
+        if isinstance(snapshot, dict):
+            for key in ("dayDataRead", "deliveryComplete"):
+                if key in snapshot and type(snapshot[key]) is not bool:
+                    snapshot.pop(key)
         if delivery_facts is not None:
             snapshot = projected.setdefault("outputSnapshot", {})
             for key, value in delivery_facts.items():
