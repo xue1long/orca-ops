@@ -785,6 +785,39 @@ def test_slice2_a04_cli_counts_due_pass_predicate_from_real_ledger(tmp_path, cap
     assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
 
 
+def test_t02_completed_run_with_missing_acceptance_field_stays_not_run_in_metrics_and_report(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    pilot_id = "a87c384f-8137-4c31-bac7-71e76963b2de"
+    db = init_db(db_path)
+    upsert_occurrences(db, [{"occurrence_key": "slot-missing", "automation_id": pilot_id, "schedule_revision": "1",
+        "scheduled_at": "2026-12-19T09:00:00+00:00", "due_at": "2026-12-19T09:00:00+00:00",
+        "timezone": "UTC", "occurrence_kind": "scheduled", "status": "fired", "occurred_at": "2026-12-19T09:01:00+00:00",
+        "evidence_ref": "run:r-missing", "late": 0, "grace_until": "2026-12-19T09:05:00+00:00", "pending": 0, "planned": 1}])
+    upsert_observations(db, [{"id": "r-missing", "automationId": pilot_id, "source_id": "run:r-missing",
+        "observed_at": "2026-12-19T09:02:00Z", "status": "completed", "startedAt": "2026-12-19T09:01:00Z",
+        "error": None}])
+    db.close()
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    config_dir.joinpath("metrics.toml").write_text((ROOT / "config/metrics.toml").read_text(encoding="utf-8"), encoding="utf-8")
+    config_dir.joinpath("acceptance.toml").write_text((ROOT / "config/acceptance.toml").read_text(encoding="utf-8"), encoding="utf-8")
+
+    a04 = _run_cli_metric(db_path, "A04", capsys, config_dir)
+    assert (a04["n"], a04["d"], a04["not_run_count"]) == (0, 1, 1)
+    snapshot_check = next(check for check in a04["checks"] if check["check_id"] == "snapshot-complete")
+    assert (snapshot_check["result"], snapshot_check["evidence_refs"]) == ("NOT_RUN", ["run:r-missing"])
+    assert snapshot_check["note"] == "field outputSnapshot.truncated missing"
+
+    a06 = _run_cli_metric(db_path, "A06", capsys, config_dir)
+    assert (a06["n"], a06["d"], a06["execution_pass_count"], a06["acceptance_not_run_count"]) == (0, 1, 1, 1)
+    assert next(check for check in a06["checks"] if check["check_id"] == "snapshot-complete")["result"] == "NOT_RUN"
+
+    assert main(["--db", str(db_path), "report"]) == 0
+    report = capsys.readouterr().out
+    assert "snapshot-complete: NOT_RUN (field_eq) evidence=run:r-missing" in report
+    assert "NOT_RUN=1" in report
+
+
 def test_a07_cli_evaluates_unknown_occurrences_from_real_ledger(tmp_path, capsys):
     db_path = tmp_path / "ledger.sqlite"
     db = init_db(db_path)
