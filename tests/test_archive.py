@@ -71,8 +71,8 @@ def test_archive_writes_compressed_contract_and_removes_only_expired_rows(tmp_pa
     db.close()
     checked = replay_preflight(tmp_path / "archive", start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
                                executable_commit=doc["source_commit"])
-    assert checked["status"] == "unavailable_version" and checked["successful"] is False
-    assert "dependency artifacts" in checked["reason"]
+    assert checked["status"] == "partial_missing_data" and checked["successful"] is False
+    assert any(dep.startswith("config.metrics.A01.formula") for dep in checked["missing_dependencies"])
 
 
 def test_archive_allowlist_failure_keeps_entire_hot_batch(tmp_path):
@@ -85,6 +85,48 @@ def test_archive_allowlist_failure_keeps_entire_hot_batch(tmp_path):
     assert len(rows(db, "observations")) == 1 and len(rows(db, "collection_attempts")) == 1
     assert not list((tmp_path / "archive").glob("*.jsonl.gz"))
     db.close()
+
+
+def test_free_text_is_excluded_and_dependent_replay_is_partial(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    upsert_observations(db, [{"id": "safe-run", "source_id": "run:safe-run", "automationId": "a1",
+        "observed_at": "2020-01-02T12:00:00Z", "status": "completed", "trigger": "scheduled",
+        "workspaceDisplayName": "WORKSPACE_SENTINEL", "title": "TITLE_SENTINEL", "sourceContext": {"path": "SOURCE_PATH_SENTINEL"},
+        "outputSnapshot": {"truncated": False, "content": "OUTPUT_SENTINEL"},
+        "error": {"message": "ERROR_SENTINEL", "name": "ERROR_NAME_SENTINEL"},
+        "usage": {"provider": "PRIVATE_PROVIDER_SENTINEL", "model": "PRIVATE_MODEL_SENTINEL", "totalTokens": 9}}])
+    db.close()
+    archive = tmp_path / "archive"
+    archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    shard = gzip.decompress((archive / "2020-01-02.jsonl.gz").read_bytes()).decode()
+    for sentinel in ("WORKSPACE_SENTINEL", "TITLE_SENTINEL", "SOURCE_PATH_SENTINEL", "OUTPUT_SENTINEL",
+                     "ERROR_SENTINEL", "ERROR_NAME_SENTINEL", "PRIVATE_PROVIDER_SENTINEL", "PRIVATE_MODEL_SENTINEL"):
+        assert sentinel not in shard
+    document = json.loads(shard)
+    observation = next(record["value"] for record in document["records"] if record.get("table") == "observations")
+    payload = json.loads(observation["payload_json"])
+    assert payload["status"] == "completed" and payload["usage"]["totalTokens"] == 9
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                              current_version=True)
+    assert result["status"] == "partial_missing_data" and result["successful"] is False
+    assert any(dep.startswith("observations.workspaceDisplayName") for dep in result["missing_dependencies"])
+    assert any(dep.startswith("observations.error") for dep in result["missing_dependencies"])
+    config = _config(tmp_path)
+    metrics = config / "metrics.toml"
+    metrics.write_text(metrics.read_text(encoding="utf-8").replace("confirmed_fired_occurrences / N_expected", "METRIC_TEXT_SENTINEL"), encoding="utf-8")
+    acceptance = config / "acceptance.toml"
+    acceptance.write_text(acceptance.read_text(encoding="utf-8").replace('value = "completed"', 'value = "ACCEPTANCE_TEXT_SENTINEL"'), encoding="utf-8")
+    reprobe = tmp_path / "reprobe-archive"
+    reprobe_db = tmp_path / "reprobe.sqlite"
+    _seed(reprobe_db)
+    archive_eligible(reprobe_db, config, reprobe, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    config_shard = gzip.decompress((reprobe / "2020-01-02.jsonl.gz").read_bytes()).decode()
+    assert "METRIC_TEXT_SENTINEL" not in config_shard and "ACCEPTANCE_TEXT_SENTINEL" not in config_shard
+    assert "config.acceptance" in config_shard
+    from orca_ops.cli import _project_report_model
+    report = _project_report_model({"additional_runs": [{"automation_id": "a1", "status": "fired", "title": "REPORT_SENTINEL"}]})
+    assert "REPORT_SENTINEL" not in json.dumps(report)
 
 
 def test_hot_window_rows_are_not_archived(tmp_path):
@@ -107,7 +149,7 @@ def test_replay_reports_missing_integrity_and_version_without_fallback(tmp_path)
     _seed(db_path)
     archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
     assert replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
-                            executable_commit="different") ["status"] == "unavailable_version"
+                            executable_commit="different") ["status"] == "partial_missing_data"
     manifest_path = archive / "manifest-v1.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["shards"][0]["shard"] = "..\\ledger.sqlite"

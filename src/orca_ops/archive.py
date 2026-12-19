@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -25,8 +26,18 @@ TABLE_FIELDS = {
     "metric_results": ("result_id", "metric_id", "metric_version", "window", "n", "d", "exclusions_json", "status", "as_of", "evidence_refs_json", "revision_reason", "supersedes", "unknown_count", "checks_json", "not_run_count", "blocked_count"),
 }
 TIME_FIELDS = {"collection_attempts": "observed_at", "observations": "observed_at", "expected_occurrences": "scheduled_at", "metric_results": "as_of"}
-TOP_LEVEL_FIELDS = set(FIELDS_AUTOMATION) | set(FIELDS_RUN) | {"source_id", "observed_at", "collection_truncated", "pages_fetched", "nameTruncated", "workspaceDisplayNameTruncated", "runContext", "startedBy", "outputSnapshot", "precheckResult", "error", "usage", "triggerSummaryHash", "providerSessionIdHash", "attributionHash"}
-NESTED_FIELDS = {"runContext": {"kind", "repoId", "hostId"}, "startedBy": {"sessionId"}, "outputSnapshot": {"format", "capturedAt", "truncated"}, "precheckResult": {"exitCode", "timedOut", "durationMs"}, "error": {"code", "type", "status", "name"}, "usage": {"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "estimatedCostSource", "status", "provider", "model", "unavailableReason", "providerSessionIdHash", "attributionHash"}}
+TOP_LEVEL_FIELDS = set(FIELDS_AUTOMATION) | set(FIELDS_RUN) | {"source_id", "observed_at", "collection_truncated", "pages_fetched", "nameTruncated", "workspaceDisplayNameTruncated", "runContext", "startedBy", "outputSnapshot", "precheckResult", "error", "usage", "triggerSummaryHash", "providerSessionIdHash", "attributionHash", "title", "sourceContext"}
+NESTED_FIELDS = {"runContext": {"kind", "repoId", "hostId"}, "startedBy": {"sessionId"}, "outputSnapshot": {"format", "capturedAt", "truncated", "content"}, "precheckResult": {"exitCode", "timedOut", "durationMs"}, "error": {"code", "type", "status", "name", "message"}, "usage": {"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "estimatedCostSource", "status", "provider", "model", "unavailableReason", "providerSessionIdHash", "attributionHash"}}
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/|_+-]{0,255}\Z")
+CLOSED_ENUMS = {"status": {"completed", "failed", "running", "pending", "fired", "missed", "expected", "unknown", "skipped_precheck", "n/d", "N/A", "PASS", "NOT_RUN", "BLOCKED"},
+                "trigger": {"scheduled", "manual", "retry", "unknown"},
+                "kind": {"automation", "run", "scheduled", "manual", "retry"},
+                "format": {"json", "text", "markdown", "unknown"},
+                "method": {"field_eq", "field_falsy", "field_truthy", "field_in"},
+                "on_missing_field": {"NOT_RUN", "BLOCKED"}}
+TIMESTAMP_FIELDS = {"observed_at", "startedAt", "dispatchedAt", "createdAt", "launchedAt", "scheduledFor", "capturedAt", "scheduled_at", "due_at", "occurred_at", "grace_until", "completeness_observed_at", "as_of"}
+NUMERIC_FIELDS = {"runNumber", "exitCode", "durationMs", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "n", "d", "unknown_count", "not_run_count", "blocked_count", "late", "pending", "planned", "truncated", "complete", "failed", "pages_fetched", "completeness_truncated", "version", "schedule_revision", "minimum_sample", "grace_minutes"}
+FREE_TEXT_OBSERVATION_FIELDS = {"name", "workspaceDisplayName", "message", "title", "content", "path", "sourceContext", "error"}
 
 
 class ArchiveError(ValueError):
@@ -343,24 +354,136 @@ def _stamp(value: Any) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _validate_observation(row: dict[str, Any]) -> dict[str, Any]:
+def _project_observation(row: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     try:
         payload = json.loads(row["payload_json"])
     except (KeyError, json.JSONDecodeError, TypeError):
         raise ArchiveError("sensitive-field/allowlist validation failed; batch retained hot") from None
     if not isinstance(payload, dict) or set(payload) - TOP_LEVEL_FIELDS:
         raise ArchiveError("sensitive-field/allowlist validation failed; batch retained hot")
+    projected: dict[str, Any] = {}
+    missing: set[str] = set()
     for key, value in payload.items():
-        if key in NESTED_FIELDS:
+        if key.endswith("Hash"):
+            if value:
+                missing.add(f"observations.{key.removesuffix('Hash')}")
             continue
-        _validate_scalar(value)
-    for key, allowed in NESTED_FIELDS.items():
-        if key in payload and payload[key] is not None and (not isinstance(payload[key], dict) or set(payload[key]) - allowed):
-            raise ArchiveError("sensitive-field/allowlist validation failed; batch retained hot")
-        if isinstance(payload.get(key), dict):
-            for value in payload[key].values():
-                _validate_scalar(value)
-    return {**row, "payload_json": json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))}
+        if key in FREE_TEXT_OBSERVATION_FIELDS or key.endswith("Truncated") and key.startswith(("name", "workspace")):
+            if value not in (None, "", False):
+                missing.add(f"observations.{key}")
+            continue
+        if key in NESTED_FIELDS:
+            if value is None:
+                continue
+            if not isinstance(value, dict) or set(value) - NESTED_FIELDS[key]:
+                raise ArchiveError("sensitive-field/allowlist validation failed; batch retained hot")
+            nested = {}
+            for child, child_value in value.items():
+                if key == "error" or (key == "outputSnapshot" and child == "content"):
+                    if child_value not in (None, "", False):
+                        missing.add(f"observations.error.{child}")
+                    continue
+                if (child in {"provider", "model", "unavailableReason", "estimatedCostSource"} and
+                        child_value is not None and child_value not in CLOSED_ENUMS.get(child, set())):
+                    missing.add(f"observations.usage.{child}")
+                    continue
+                safe = _safe_projected_value(child, child_value)
+                if safe is None and child_value is not None:
+                    missing.add(f"observations.{key}.{child}")
+                elif safe is not None:
+                    nested[child] = safe
+            if nested:
+                projected[key] = nested
+            continue
+        safe = _safe_projected_value(key, value)
+        if safe is None and value is not None:
+            missing.add(f"observations.{key}")
+        elif safe is not None:
+            projected[key] = safe
+    return {**row, "payload_json": json.dumps(projected, ensure_ascii=False, sort_keys=True, separators=(",", ":"))}, sorted(missing)
+
+
+def _safe_projected_value(key: str, value: Any) -> Any | None:
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    if not isinstance(value, str):
+        raise ArchiveError("sensitive-field/allowlist validation failed; batch retained hot")
+    if key in TIMESTAMP_FIELDS:
+        return _stamp(value).isoformat().replace("+00:00", "Z")
+    if key in CLOSED_ENUMS:
+        return value if value in CLOSED_ENUMS[key] else None
+    if key.endswith("Hash") and re.fullmatch(r"[0-9a-f]{64}", value):
+        return value
+    if (key in {"id", "automationId", "automation_id", "source_id", "occurrence_key", "occurrence_id", "attempt_id", "result_id", "metric_id", "metric_version", "schedule_revision", "timezone", "workspaceId", "repoId", "hostId", "sessionId", "chatSessionId", "terminalSessionId", "terminalPaneKey", "terminalPtyId", "evidence_ref", "supersedes", "field", "acceptance_predicate_ref", "precheck"}
+            and ID_RE.fullmatch(value)):
+        return value
+    return None
+
+
+def _project_config(name: str, value: Any) -> tuple[Any, list[str]]:
+    missing: set[str] = set()
+    if name == "plans.toml":
+        projected = []
+        for plan in value:
+            item = {key: plan[key] for key in ("automation_id", "schedule_revision", "timezone", "grace_minutes", "acceptance_predicate_ref") if key in plan}
+            try:
+                rule = plan.get("rrule", "")
+                if not re.fullmatch(r"FREQ=(?:HOURLY|DAILY)(?:;BY(?:MINUTE|HOUR)=[0-9]+){0,2}", rule):
+                    raise ValueError
+                item["rrule"] = rule
+                if "precheck" in plan and ID_RE.fullmatch(plan["precheck"]):
+                    item["precheck"] = plan["precheck"]
+            except (TypeError, ValueError):
+                missing.add(f"config.plans.{plan.get('automation_id', 'unknown')}.rrule")
+            projected.append(item)
+        return projected, sorted(missing)
+    if name == "metrics.toml":
+        projected = {}
+        for metric_id, metric in value.items():
+            safe_metric = {}
+            if ID_RE.fullmatch(metric_id):
+                if isinstance(metric.get("version"), str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", metric["version"]):
+                    safe_metric["version"] = metric["version"]
+                else:
+                    missing.add(f"config.metrics.{metric_id}.version")
+                if "source_fields" in metric:
+                    safe_sources = [entry for entry in metric["source_fields"] if isinstance(entry, str) and ID_RE.fullmatch(entry)]
+                    safe_metric["source_fields"] = safe_sources
+                    if len(safe_sources) != len(metric["source_fields"]):
+                        missing.add(f"config.metrics.{metric_id}.source_fields")
+                if "minimum_sample" in metric:
+                    safe_metric["minimum_sample"] = metric["minimum_sample"]
+                projected[metric_id] = safe_metric
+            else:
+                missing.add("config.metrics.invalid_identifier")
+            for field in ("formula", "definition", "evidence_index", "inclusion_rule", "missing_rule", "owner", "threshold", "window", "timezone"):
+                if field in metric:
+                    missing.add(f"config.metrics.{metric_id}.{field}")
+        return projected, sorted(missing)
+    if name == "acceptance.toml":
+        projected = []
+        for predicate in value:
+            item = {key: predicate[key] for key in ("id", "version", "applies_to", "on_missing_field") if key in predicate}
+            checks = []
+            for check in predicate.get("checks", []):
+                safe = {key: check[key] for key in ("id", "method", "field") if key in check}
+                for field in ("value", "values"):
+                    if field not in check:
+                        continue
+                    raw_values = check[field] if isinstance(check[field], list) else [check[field]]
+                    if all(isinstance(entry, (bool, int, float)) and not isinstance(entry, str) for entry in raw_values):
+                        safe[field] = check[field]
+                    elif all(isinstance(entry, str) and entry in CLOSED_ENUMS.get(check.get("field", ""), set()) for entry in raw_values):
+                        safe[field] = check[field]
+                    else:
+                        missing.add(f"config.acceptance.{predicate.get('id', 'unknown')}.{check.get('id', 'unknown')}.{field}")
+                checks.append(safe)
+            item["checks"] = checks
+            projected.append(item)
+        return projected, sorted(missing)
+    raise ArchiveError("unsupported configuration snapshot")
 
 
 def _validate_scalar(value: Any) -> None:
@@ -380,12 +503,33 @@ def _read_config(config_dir: Path) -> list[dict[str, Any]]:
     for name, loader in (("plans.toml", load_plans), ("metrics.toml", load_metrics), ("acceptance.toml", load_acceptance)):
         path = config_dir / name
         if not path.exists() and name == "acceptance.toml":
-            snapshots.append({"kind": "config", "name": name, "sha256": None, "value": []})
+            snapshots.append({"kind": "config", "name": name, "sha256": None, "value": [], "missing_dependencies": []})
             continue
         value = loader(path)
+        projected, missing = _project_config(name, value)
         raw = path.read_bytes()
-        snapshots.append({"kind": "config", "name": name, "sha256": hashlib.sha256(raw).hexdigest(), "value": value})
+        snapshots.append({"kind": "config", "name": name, "sha256": hashlib.sha256(raw).hexdigest(), "value": projected,
+                          "missing_dependencies": missing})
     return snapshots
+
+
+def _project_row(table: str, row: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    if table == "observations":
+        projected, missing = _project_observation(row)
+        return projected, missing
+    projected = {}
+    missing = []
+    for key, value in row.items():
+        if key in {"exclusions_json", "evidence_refs_json", "checks_json", "revision_reason"}:
+            if value not in (None, "", "[]"):
+                missing.append(f"{table}.{key}")
+            continue
+        safe = _safe_projected_value(key, value)
+        if safe is None and value is not None:
+            missing.append(f"{table}.{key}")
+        else:
+            projected[key] = safe
+    return projected, sorted(missing)
 
 
 def _git_commit() -> str:
@@ -426,7 +570,9 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
     db.execute("BEGIN IMMEDIATE")
     init_archive_schema(db, commit=False)
     candidates: dict[str, list[dict[str, Any]]] = {}
+    dependencies_by_day: dict[str, set[str]] = {}
     ids: dict[str, list[tuple[str, Any]]] = {}
+    config_missing = {dependency for record in config_records for dependency in record.get("missing_dependencies", [])}
     for table, fields in TABLE_FIELDS.items():
         present = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
         if not present:
@@ -437,15 +583,14 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
             day = _stamp(row[TIME_FIELDS[table]])
             if day >= cutoff:
                 continue
-            if table == "observations":
-                row = _validate_observation(row)
             if set(row) - set(fields):
                 # Schema additions require a contract migration; never silently discard them.
                 raise ArchiveError(f"{table} schema is not supported by archive contract v{CONTRACT_VERSION}")
-            for value in row.values():
-                _validate_scalar(value)
             shard_day = day.strftime("%Y-%m-%d")
-            candidates.setdefault(shard_day, []).append({"kind": "row", "table": table, "value": {key: row.get(key) for key in fields}})
+            projected, missing = _project_row(table, row)
+            candidates.setdefault(shard_day, []).append({"kind": "row", "table": table, "value": projected})
+            dependencies_by_day.setdefault(shard_day, set()).update(config_missing)
+            dependencies_by_day[shard_day].update(missing)
             ids.setdefault(table, []).append((fields[0], row[fields[0]]))
     if not candidates:
         db.commit()
@@ -472,7 +617,8 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
     for day, records in sorted(candidates.items()):
         doc = {"contract_version": CONTRACT_VERSION, "source_commit": commit,
                "generated_at": now.isoformat(), "utc_day": day,
-               "metadata_only": True, "records": records + config_records}
+               "metadata_only": True, "records": records + config_records,
+               "missing_dependencies": sorted(dependencies_by_day.get(day, set()))}
         data = (json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         digest = hashlib.sha256(data).hexdigest()
         name = f"{day}.jsonl.gz"
@@ -488,7 +634,8 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
                 if (not isinstance(existing, dict) or existing.get("contract_version") != CONTRACT_VERSION or
                         existing.get("metadata_only") is not True or existing.get("utc_day") != day or
                         not isinstance(existing.get("source_commit"), str) or not existing["source_commit"] or
-                        existing.get("records") != records + config_records or existing_rows != records):
+                        existing.get("records") != records + config_records or existing_rows != records or
+                        existing.get("missing_dependencies") != sorted(dependencies_by_day.get(day, set()))):
                     raise ArchiveError("orphan archive shard does not match retained hot rows")
             except (OSError, EOFError, gzip.BadGzipFile, json.JSONDecodeError, AttributeError):
                 raise ArchiveError("orphan archive shard cannot be safely reconciled; hot rows retained") from None
@@ -503,13 +650,16 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
                                             prior_entry.get("source_commit") != existing["source_commit"] or
                                             prior_entry.get("contract_version") != CONTRACT_VERSION or
                                             prior_entry.get("record_types") != record_types or
-                                            prior_entry.get("config_hashes") != config_hashes):
+                                            prior_entry.get("config_hashes") != config_hashes or
+                                            prior_entry.get("missing_dependencies") != sorted(dependencies_by_day.get(day, set()))):
                 raise ArchiveError("manifest entry does not match retained shard; hot rows retained")
             marker_rows.append({"shard": name, "contract_version": CONTRACT_VERSION, "utc_day": day,
                                 "source_commit": existing.get("source_commit", commit), "sha256": digest,
                                 "compressed_sha256": compressed_digest,
                                 "row_count": len(records), "record_types": record_types,
-                                "config_hashes": config_hashes})
+                                "config_hashes": config_hashes,
+                                "missing_dependencies": sorted(dependencies_by_day.get(day, set())),
+                                "input_completeness": "partial_missing_data" if dependencies_by_day.get(day) else "complete"})
             shard_results.append({"shard": name, "sha256": digest, "rows": len(records)})
             continue
         fd, temp_name = tempfile.mkstemp(prefix=f".{day}.", suffix=".tmp", dir=archive_dir)
@@ -529,7 +679,9 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
         marker_rows.append({"shard": name, "contract_version": CONTRACT_VERSION, "utc_day": day, "source_commit": commit,
                             "sha256": digest, "compressed_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
                             "row_count": len(records), "record_types": sorted({item["table"] for item in records}),
-                            "config_hashes": {item["name"]: item["sha256"] for item in config_records}})
+                            "config_hashes": {item["name"]: item["sha256"] for item in config_records},
+                            "missing_dependencies": sorted(dependencies_by_day.get(day, set())),
+                            "input_completeness": "partial_missing_data" if dependencies_by_day.get(day) else "complete"})
         shard_results.append({"shard": name, "sha256": digest, "rows": len(records)})
     new_days = {item["utc_day"] for item in marker_rows}
     manifest = {"contract_version": CONTRACT_VERSION, "generated_at": now.isoformat(), "cutoff_utc": cutoff.isoformat(),
@@ -592,6 +744,10 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
                 not isinstance(item.get("compressed_sha256"), str) or
                 not isinstance(item.get("row_count"), int) or isinstance(item.get("row_count"), bool) or
                 not isinstance(item.get("source_commit"), str) or item["utc_day"] in entries or
+                not isinstance(item.get("record_types"), list) or not isinstance(item.get("config_hashes"), dict) or
+                not isinstance(item.get("missing_dependencies"), list) or
+                item.get("input_completeness") not in {"complete", "partial_missing_data"} or
+                (bool(item.get("missing_dependencies")) != (item.get("input_completeness") == "partial_missing_data")) or
                 not _valid_utc_day(item["utc_day"])):
             return {"status": "integrity_failed", "missing": [], "successful": False}
         entries[item["utc_day"]] = item
@@ -637,6 +793,7 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
         actual_types = sorted({record.get("table") for record in row_records})
         config_records = [record for record in records if isinstance(record, dict) and record.get("kind") == "config"] if isinstance(records, list) else []
         actual_config_hashes = {record.get("name"): record.get("sha256") for record in config_records}
+        missing_dependencies = doc.get("missing_dependencies") if isinstance(doc, dict) else None
         if (len(config_records) != 3 or set(actual_config_hashes) != {"plans.toml", "metrics.toml", "acceptance.toml"} or
                 len(actual_config_hashes) != len(config_records)):
             integrity.append(day)
@@ -646,7 +803,9 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
                 not isinstance(doc, dict) or doc.get("contract_version") != CONTRACT_VERSION or doc.get("utc_day") != day or
                 doc.get("source_commit") != entry.get("source_commit") or
                 len(row_records) != entry.get("row_count") or entry.get("record_types") != actual_types or
-                entry.get("config_hashes") != actual_config_hashes):
+                actual_types != sorted(set(actual_types) & set(TABLE_FIELDS)) or
+                entry.get("config_hashes") != actual_config_hashes or
+                not isinstance(missing_dependencies, list) or entry.get("missing_dependencies") != missing_dependencies):
             integrity.append(day)
         else:
             source_commits.add(entry.get("source_commit"))
@@ -654,6 +813,10 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
         return {"status": "integrity_failed", "days": integrity, "successful": False}
     if missing:
         return {"status": "incomplete_inputs", "missing": missing, "successful": False}
+    missing_dependencies = sorted({dependency for day in wanted for dependency in entries[day].get("missing_dependencies", [])})
+    if missing_dependencies:
+        return {"status": "partial_missing_data", "missing_dependencies": missing_dependencies,
+                "successful": False}
     if current_version:
         selected = "current"
     else:
