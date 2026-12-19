@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -317,11 +318,29 @@ def test_safe_inherited_acl_model_passes_validator(monkeypatch, tmp_path):
     import orca_ops.archive as archive_module
 
     current, system, admins = "S-1-5-21-1", "S-1-5-18", "S-1-5-32-544"
+    parent, child = tmp_path / "parent", tmp_path / "child.txt"
+    parent.mkdir()
+    child.write_text("fixture", encoding="utf-8")
+    parent_model = {"currentSid": current, "ownerSid": current, "protected": True,
+                    "access": [{"sid": sid, "inherited": False, "type": "Allow", "rights": 0x1F01FF}
+                               for sid in (current, system, admins)]}
+    child_model = {"currentSid": current, "ownerSid": current, "protected": False,
+                   "access": [{"sid": sid, "inherited": True, "type": "Allow", "rights": 0x1F01FF}
+                              for sid in (current, system, admins)]}
+    monkeypatch.setattr(archive_module, "_windows_acl_snapshot", lambda path: parent_model if Path(path) == parent else child_model)
+    _validate_windows_acl(child, parent_path=parent)
+
+
+def test_unprotected_acl_without_controlled_parent_fails(monkeypatch, tmp_path):
+    import orca_ops.archive as archive_module
+
+    current, system, admins = "S-1-5-21-1", "S-1-5-18", "S-1-5-32-544"
     monkeypatch.setattr(archive_module, "_windows_acl_snapshot", lambda _path: {
         "currentSid": current, "ownerSid": current, "protected": False,
         "access": [{"sid": sid, "inherited": True, "type": "Allow", "rights": 0x1F01FF}
                    for sid in (current, system, admins)]})
-    _validate_windows_acl(tmp_path)
+    with pytest.raises(ArchiveError, match="ACL is not restricted"):
+        _validate_windows_acl(tmp_path)
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="native Windows security APIs")
@@ -382,6 +401,30 @@ def test_replay_rejects_manifest_record_type_mismatch(tmp_path):
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["shards"][0]["record_types"] = ["not_a_ledger_table"]
     path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                              current_version=True)
+    assert result["status"] == "integrity_failed"
+
+
+def test_replay_rejects_self_consistent_unknown_table_type(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive = tmp_path / "archive"
+    archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    shard = archive / "2020-01-02.jsonl.gz"
+    doc = json.loads(gzip.decompress(shard.read_bytes()))
+    row = next(record for record in doc["records"] if record["kind"] == "row")
+    row["table"] = "attacker_table"
+    raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    compressed = gzip.compress(raw, mtime=0)
+    shard.write_bytes(compressed)
+    manifest_path = archive / "manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["shards"][0]
+    entry["record_types"] = ["attacker_table"]
+    entry["sha256"] = hashlib.sha256(raw).hexdigest()
+    entry["compressed_sha256"] = hashlib.sha256(compressed).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
                               current_version=True)
     assert result["status"] == "integrity_failed"

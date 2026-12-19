@@ -166,15 +166,31 @@ def _current_windows_sid() -> str:
         kernel.CloseHandle(token)
 
 
-def _validate_windows_acl(path: Path, *, kind: str = "data path") -> None:
+def _acl_entries_restricted(acl: dict[str, Any], *, require_protected: bool) -> bool:
+    allowed = {acl.get("currentSid"), "S-1-5-18", "S-1-5-32-544"}
+    entries = acl.get("access")
+    entries = entries if isinstance(entries, list) else [entries]
+    return (acl.get("ownerSid") in allowed and (not require_protected or acl.get("protected") is True) and
+            all(isinstance(entry, dict) and entry.get("sid") in allowed and entry.get("type") == "Allow"
+                and entry.get("rights") == 0x1F01FF for entry in entries) and
+            {entry.get("sid") for entry in entries} == allowed)
+
+
+def _validate_windows_acl(path: Path, *, kind: str = "data path", parent_path: Path | None = None) -> None:
     try:
         acl = _windows_acl_snapshot(path)
-        allowed = {acl["currentSid"], "S-1-5-18", "S-1-5-32-544"}
-        entries = acl["access"] if isinstance(acl["access"], list) else [acl["access"]]
-        if (acl.get("ownerSid") not in allowed or
-                any(entry.get("sid") not in allowed or entry.get("type") != "Allow"
-                    or entry.get("rights") != 0x1F01FF for entry in entries) or
-                {entry.get("sid") for entry in entries} != allowed):
+        if acl.get("protected") is True:
+            valid = _acl_entries_restricted(acl, require_protected=True)
+        elif parent_path is not None:
+            parent_acl = _windows_acl_snapshot(parent_path)
+            parent_ok = _acl_entries_restricted(parent_acl, require_protected=True)
+            inherited = [entry for entry in acl.get("access", []) if entry.get("inherited")]
+            parent_entries = {(entry.get("sid"), entry.get("type"), entry.get("rights")) for entry in parent_acl.get("access", [])}
+            inherited_ok = all((entry.get("sid"), entry.get("type"), entry.get("rights")) in parent_entries for entry in inherited)
+            valid = parent_ok and inherited_ok and _acl_entries_restricted(acl, require_protected=False)
+        else:
+            valid = False
+        if not valid:
             raise ArchiveError(f"{kind} ACL is not restricted to the current user, SYSTEM, and Administrators")
     except ArchiveError:
         raise
@@ -238,7 +254,7 @@ def open_ledger(path: str | Path, *, readonly: bool = False) -> sqlite3.Connecti
     if target.exists():
         _reject_reparse(target)
         if os.name == "nt":
-            _validate_windows_acl(target, kind="SQLite ledger file")
+            _validate_windows_acl(target, kind="SQLite ledger file", parent_path=target.parent)
     elif readonly:
         raise FileNotFoundError(target)
     if readonly:
@@ -259,14 +275,14 @@ def _write_manifest_atomic(directory: Path, manifest_path: Path, data: bytes) ->
     _validate_directory(canonical, canonical.parent)
     if _reject_reparse_if_present(manifest_path):
         if os.name == "nt":
-            _validate_windows_acl(manifest_path, kind="archive manifest file")
+            _validate_windows_acl(manifest_path, kind="archive manifest file", parent_path=canonical)
     fd, name = tempfile.mkstemp(prefix=".manifest-v1.", suffix=".tmp", dir=canonical)
     temporary = Path(name)
     fd_open = True
     try:
         if os.name == "nt":
             _restrict_windows_acl(temporary)
-            _validate_windows_acl(temporary, kind="new archive manifest file")
+            _validate_windows_acl(temporary, kind="new archive manifest file", parent_path=canonical)
         _reject_reparse(temporary)
         with os.fdopen(fd, "wb") as stream:
             fd_open = False
@@ -393,7 +409,7 @@ def archive_eligible(db_path: str | Path, config_dir: str | Path, archive_dir: s
     if db_path.exists():
         _validate_directory(db_path.parent, root if db_path.parent.is_relative_to(root) else db_path.parent)
         if os.name == "nt":
-            _validate_windows_acl(db_path, kind="SQLite ledger file")
+            _validate_windows_acl(db_path, kind="SQLite ledger file", parent_path=db_path.parent)
     return _archive_eligible_locked(db_path, config_dir, archive_dir, as_of=as_of)
 
 
@@ -443,7 +459,7 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
     prior_shards = []
     if _reject_reparse_if_present(manifest_path):
         if os.name == "nt":
-            _validate_windows_acl(manifest_path, kind="archive manifest file")
+            _validate_windows_acl(manifest_path, kind="archive manifest file", parent_path=archive_dir)
         try:
             old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if (not isinstance(old_manifest, dict) or old_manifest.get("contract_version") != CONTRACT_VERSION or
@@ -464,7 +480,7 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
         if destination.exists():
             _reject_reparse(destination)
             if os.name == "nt":
-                _validate_windows_acl(destination, kind="archive shard file")
+                _validate_windows_acl(destination, kind="archive shard file", parent_path=archive_dir)
             try:
                 with gzip.open(destination, "rb") as stream:
                     existing = json.loads(stream.read(256 * 1024 * 1024 + 1))
@@ -505,7 +521,7 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
                     raise ArchiveError("archive shard integrity verification failed")
             if os.name == "nt":
                 _restrict_windows_acl(Path(temp_name))
-                _validate_windows_acl(Path(temp_name), kind="new archive shard file")
+                _validate_windows_acl(Path(temp_name), kind="new archive shard file", parent_path=archive_dir)
             os.replace(temp_name, destination)
         finally:
             if os.path.exists(temp_name):
@@ -557,7 +573,7 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
     if manifest_path.exists():
         _reject_reparse(manifest_path)
         if os.name == "nt":
-            _validate_windows_acl(manifest_path, kind="archive manifest file")
+            _validate_windows_acl(manifest_path, kind="archive manifest file", parent_path=root)
     if not manifest_path.exists():
         return {"status": "incomplete_inputs", "missing": ["manifest-v1.json"], "successful": False}
     try:
@@ -597,7 +613,7 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
             continue
         try:
             if os.name == "nt":
-                _validate_windows_acl(path, kind="archive shard file")
+                _validate_windows_acl(path, kind="archive shard file", parent_path=root)
             compressed = path.read_bytes()
             if len(compressed) > 512 * 1024 * 1024:
                 integrity.append(day)
@@ -613,9 +629,18 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
             continue
         records = doc.get("records") if isinstance(doc, dict) else None
         row_records = [record for record in records if isinstance(record, dict) and record.get("kind") == "row"] if isinstance(records, list) else []
+        if (not isinstance(records, list) or len(row_records) + sum(
+                1 for record in records if isinstance(record, dict) and record.get("kind") == "config") != len(records) or
+                any(record.get("table") not in TABLE_FIELDS for record in row_records)):
+            integrity.append(day)
+            continue
         actual_types = sorted({record.get("table") for record in row_records})
         config_records = [record for record in records if isinstance(record, dict) and record.get("kind") == "config"] if isinstance(records, list) else []
         actual_config_hashes = {record.get("name"): record.get("sha256") for record in config_records}
+        if (len(config_records) != 3 or set(actual_config_hashes) != {"plans.toml", "metrics.toml", "acceptance.toml"} or
+                len(actual_config_hashes) != len(config_records)):
+            integrity.append(day)
+            continue
         if (hashlib.sha256(compressed).hexdigest() != entry.get("compressed_sha256") or
                 hashlib.sha256(raw).hexdigest() != entry.get("sha256") or
                 not isinstance(doc, dict) or doc.get("contract_version") != CONTRACT_VERSION or doc.get("utc_day") != day or
