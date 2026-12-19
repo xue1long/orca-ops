@@ -47,13 +47,14 @@ def default_ledger_path() -> Path:
 
 
 def prepare_data_root(root: str | Path) -> Path:
-    """Create the standard directory layout and restrict Windows ACL inheritance."""
-    root = Path(root)
+    """Create and validate the standard layout before returning any storage path."""
+    root = _canonical_directory(Path(root), allow_missing=True)
     for path in (root, root / "data", root / "data" / "archive", root / "data" / "backups"):
         existed = path.exists()
         path.mkdir(parents=True, exist_ok=True)
         if os.name == "nt" and not existed:
             _restrict_windows_acl(path)
+        _validate_directory(path, root)
     return root
 
 
@@ -61,6 +62,80 @@ def _restrict_windows_acl(path: Path) -> None:
     account = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
     subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{account}:(OI)(CI)F", "SYSTEM:(OI)(CI)F", "Administrators:(OI)(CI)F"],
                    capture_output=True, text=True, check=True)
+
+
+def _windows_acl_snapshot(path: Path) -> dict[str, Any]:
+    script = ("$p=$env:ORCA_OPS_ACL_PATH; $a=Get-Acl -LiteralPath $p; "
+              "$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+              "$x=@($a.Access | ForEach-Object { @{sid=$_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; "
+              "inherited=$_.IsInherited; rights=[int]$_.FileSystemRights; type=$_.AccessControlType.ToString()} }); "
+              "@{owner=$a.Owner; ownerSid=([System.Security.Principal.NTAccount]$a.Owner).Translate([System.Security.Principal.SecurityIdentifier]).Value; "
+              "protected=$a.AreAccessRulesProtected; currentSid=$sid; access=$x} | ConvertTo-Json -Compress -Depth 5")
+    env = dict(os.environ, ORCA_OPS_ACL_PATH=str(path))
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                           capture_output=True, text=True, env=env, check=True)
+    return json.loads(result.stdout)
+
+
+def _validate_windows_acl(path: Path) -> None:
+    try:
+        acl = _windows_acl_snapshot(path)
+        allowed = {acl["currentSid"], "S-1-5-18", "S-1-5-32-544"}
+        entries = acl["access"] if isinstance(acl["access"], list) else [acl["access"]]
+        if (not acl.get("protected") or acl.get("ownerSid") not in allowed or
+                any(entry.get("sid") not in allowed or entry.get("inherited") or entry.get("type") != "Allow"
+                    or entry.get("rights") != 0x1F01FF for entry in entries) or
+                {entry.get("sid") for entry in entries} != allowed):
+            raise ArchiveError("data directory ACL is not restricted to the current user, SYSTEM, and Administrators")
+    except ArchiveError:
+        raise
+    except Exception:
+        raise ArchiveError("could not verify data directory ACL; operation stopped") from None
+
+
+def _canonical_directory(path: Path, *, allow_missing: bool) -> Path:
+    absolute = Path(os.path.abspath(path))
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current = current / part
+        if current.exists() or current.is_symlink():
+            _reject_reparse(current)
+        elif not allow_missing:
+            raise ArchiveError("archive path is missing")
+    resolved = absolute.resolve(strict=False)
+    return resolved
+
+
+def _reject_reparse(path: Path) -> None:
+    try:
+        info = path.lstat()
+        if path.is_symlink() or getattr(info, "st_file_attributes", 0) & getattr(__import__("stat"), "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            raise ArchiveError("archive path contains a symlink or reparse point")
+    except OSError:
+        raise ArchiveError("could not validate archive path") from None
+
+
+def _validate_directory(path: Path, root: Path) -> Path:
+    resolved_root = root.resolve(strict=True)
+    resolved = path.resolve(strict=True)
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError:
+        raise ArchiveError("archive path escapes the canonical data root") from None
+    _canonical_directory(path, allow_missing=False)
+    if os.name == "nt":
+        _validate_windows_acl(resolved)
+    return resolved
+
+
+def _validate_existing_layout(root: Path) -> None:
+    root = _canonical_directory(root, allow_missing=False)
+    for path in (root, root / "data", root / "data" / "archive", root / "data" / "backups"):
+        if not path.exists():
+            if path == root / "data" / "backups":
+                continue
+            raise ArchiveError("archive directory layout is incomplete")
+        _validate_directory(path, root)
 
 
 def init_archive_schema(db: sqlite3.Connection) -> None:
@@ -150,6 +225,22 @@ def _git_commit() -> str:
 
 
 def archive_eligible(db_path: str | Path, config_dir: str | Path, archive_dir: str | Path, *, as_of: datetime | None = None) -> dict[str, Any]:
+    archive_dir = Path(archive_dir)
+    root = archive_dir.parent.parent if archive_dir.parent.name == "data" else archive_dir.parent
+    if archive_dir.parent.name == "data":
+        root = prepare_data_root(root)
+    else:
+        root.mkdir(parents=True, exist_ok=True)
+        _validate_directory(root, root)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        _validate_directory(archive_dir, root)
+    db_path = _canonical_directory(Path(db_path), allow_missing=True)
+    if db_path.exists():
+        _validate_directory(db_path.parent, root if db_path.parent.is_relative_to(root) else db_path.parent)
+    return _archive_eligible_locked(db_path, config_dir, archive_dir, as_of=as_of)
+
+
+def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archive_dir: str | Path, *, as_of: datetime | None = None) -> dict[str, Any]:
     """Write verified UTC day shards, then remove only eligible rows from hot SQLite."""
     now = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff = now - timedelta(days=HOT_RETENTION_DAYS)
@@ -160,6 +251,7 @@ def archive_eligible(db_path: str | Path, config_dir: str | Path, archive_dir: s
     db = sqlite3.connect(db_path)
     db.row_factory = sqlite3.Row
     init_archive_schema(db)
+    db.execute("BEGIN IMMEDIATE")
     candidates: dict[str, list[dict[str, Any]]] = {}
     ids: dict[str, list[tuple[str, Any]]] = {}
     for table, fields in TABLE_FIELDS.items():
@@ -186,13 +278,20 @@ def archive_eligible(db_path: str | Path, config_dir: str | Path, archive_dir: s
         db.close()
         return {"status": "ok", "shards": [], "rows_archived": 0, "cutoff_utc": cutoff.isoformat()}
     archive_dir.mkdir(parents=True, exist_ok=True)
-    conflicts = [f"{day}.jsonl.gz" for day in candidates if (archive_dir / f"{day}.jsonl.gz").exists()]
-    if conflicts:
-        db.close()
-        raise ArchiveError(f"archive shard already exists: {conflicts[0]}; hot rows retained")
     marker_rows = []
     shard_results = []
     commit = _git_commit()
+    manifest_path = archive_dir / "manifest-v1.json"
+    prior_shards = []
+    if manifest_path.exists():
+        _reject_reparse(manifest_path)
+        try:
+            old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(old_manifest, dict) or old_manifest.get("contract_version") != CONTRACT_VERSION or not isinstance(old_manifest.get("shards"), list):
+                raise ArchiveError("existing manifest requires a compatible contract migration; hot rows retained")
+            prior_shards = old_manifest["shards"]
+        except (OSError, json.JSONDecodeError):
+            raise ArchiveError("existing archive manifest is invalid; hot rows retained") from None
     for day, records in sorted(candidates.items()):
         doc = {"contract_version": CONTRACT_VERSION, "source_commit": commit,
                "generated_at": now.isoformat(), "utc_day": day,
@@ -201,6 +300,24 @@ def archive_eligible(db_path: str | Path, config_dir: str | Path, archive_dir: s
         digest = hashlib.sha256(data).hexdigest()
         name = f"{day}.jsonl.gz"
         destination = archive_dir / name
+        if destination.exists():
+            _reject_reparse(destination)
+            try:
+                with gzip.open(destination, "rb") as stream:
+                    existing = json.loads(stream.read(256 * 1024 * 1024 + 1))
+                existing_rows = [record for record in existing.get("records", []) if record.get("kind") == "row"]
+                if not isinstance(existing, dict) or existing.get("utc_day") != day or existing_rows != records:
+                    raise ArchiveError("orphan archive shard does not match retained hot rows")
+            except (OSError, EOFError, gzip.BadGzipFile, json.JSONDecodeError, AttributeError):
+                raise ArchiveError("orphan archive shard cannot be safely reconciled; hot rows retained") from None
+            digest = hashlib.sha256(gzip.decompress(destination.read_bytes())).hexdigest()
+            marker_rows.append({"shard": name, "contract_version": CONTRACT_VERSION, "utc_day": day,
+                                "source_commit": existing.get("source_commit", commit), "sha256": digest,
+                                "compressed_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+                                "row_count": len(records), "record_types": sorted({item["table"] for item in records}),
+                                "config_hashes": {item["name"]: item["sha256"] for item in config_records}})
+            shard_results.append({"shard": name, "sha256": digest, "rows": len(records)})
+            continue
         fd, temp_name = tempfile.mkstemp(prefix=f".{day}.", suffix=".tmp", dir=archive_dir)
         try:
             with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as stream:
@@ -217,32 +334,27 @@ def archive_eligible(db_path: str | Path, config_dir: str | Path, archive_dir: s
                             "row_count": len(records), "record_types": sorted({item["table"] for item in records}),
                             "config_hashes": {item["name"]: item["sha256"] for item in config_records}})
         shard_results.append({"shard": name, "sha256": digest, "rows": len(records)})
-    manifest_path = archive_dir / "manifest-v1.json"
-    prior_shards = []
-    if manifest_path.exists():
-        try:
-            old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if old_manifest.get("contract_version") != CONTRACT_VERSION or not isinstance(old_manifest.get("shards"), list):
-                raise ArchiveError("existing manifest requires a compatible contract migration; hot rows retained")
-            prior_shards = old_manifest["shards"]
-        except (OSError, json.JSONDecodeError):
-            raise ArchiveError("existing archive manifest is invalid; hot rows retained") from None
+    new_days = {item["utc_day"] for item in marker_rows}
     manifest = {"contract_version": CONTRACT_VERSION, "generated_at": now.isoformat(), "cutoff_utc": cutoff.isoformat(),
-                "application_version": "0.1.0", "shards": prior_shards + marker_rows}
+                "application_version": "0.1.0", "shards": [item for item in prior_shards if item.get("utc_day") not in new_days] + marker_rows}
     manifest_data = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
     manifest_tmp = archive_dir / ".manifest-v1.tmp"
     manifest_tmp.write_bytes(manifest_data)
     os.replace(manifest_tmp, manifest_path)
-    db.execute("BEGIN IMMEDIATE")
-    for item in marker_rows:
-        db.execute("INSERT INTO archive_markers VALUES(?,?,?,?,?,?,?)",
-                   (hashlib.sha256((item["shard"] + item["sha256"]).encode()).hexdigest(), CONTRACT_VERSION,
-                    item["shard"], now.isoformat(), cutoff.isoformat(), item["row_count"], item["sha256"]))
-    for table, pairs in ids.items():
-        key = TABLE_FIELDS[table][0]
-        for _, value in pairs:
-            db.execute(f"DELETE FROM {table} WHERE {key}=?", (value,))
-    db.commit()
+    try:
+        for item in marker_rows:
+            db.execute("INSERT OR IGNORE INTO archive_markers VALUES(?,?,?,?,?,?,?)",
+                       (hashlib.sha256((item["shard"] + item["sha256"]).encode()).hexdigest(), CONTRACT_VERSION,
+                        item["shard"], now.isoformat(), cutoff.isoformat(), item["row_count"], item["sha256"]))
+        for table, pairs in ids.items():
+            key = TABLE_FIELDS[table][0]
+            for _, value in pairs:
+                db.execute(f"DELETE FROM {table} WHERE {key}=?", (value,))
+        db.commit()
+    except Exception:
+        db.rollback()
+        db.close()
+        raise
     db.close()
     return {"status": "ok", "shards": shard_results, "rows_archived": sum(item["rows"] for item in shard_results),
             "cutoff_utc": cutoff.isoformat(), "manifest": str(manifest_path)}
@@ -254,13 +366,24 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
     start_dt, end_dt = _stamp(start), _stamp(end)
     if end_dt <= start_dt:
         raise ArchiveError("replay end must be later than start")
-    root = Path(archive_dir)
+    requested_root = _canonical_directory(Path(archive_dir), allow_missing=True)
+    if not requested_root.exists():
+        return {"status": "incomplete_inputs", "missing": ["manifest-v1.json"], "successful": False}
+    root = _canonical_directory(requested_root, allow_missing=False)
+    data_root = root.parent.parent if root.parent.name == "data" else root.parent
+    if root.parent.name == "data":
+        _validate_existing_layout(data_root)
+    _validate_directory(root, data_root)
     manifest_path = root / "manifest-v1.json"
+    if manifest_path.exists():
+        _reject_reparse(manifest_path)
     if not manifest_path.exists():
         return {"status": "incomplete_inputs", "missing": ["manifest-v1.json"], "successful": False}
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return {"status": "integrity_failed", "missing": [], "successful": False}
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("shards"), list):
         return {"status": "integrity_failed", "missing": [], "successful": False}
     if manifest.get("contract_version") != CONTRACT_VERSION:
         return {"status": "unavailable_version", "contract_version": manifest.get("contract_version"), "successful": False}
@@ -278,6 +401,7 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
             integrity.append(day)
             continue
         path = root / expected_name
+        _reject_reparse(path) if path.exists() else None
         if not path.is_file():
             missing.append(day)
             continue
@@ -316,6 +440,9 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
         if not executable_commit or len(required_commits) != 1 or executable_commit != required_commits[0]:
             return {"status": "unavailable_version", "required_commits": required_commits,
                     "selected_version": selected, "successful": False}
+        return {"status": "unavailable_version", "required_commits": required_commits,
+                "reason": "historical dependency artifacts are not archived or restored", "selected_version": selected,
+                "successful": False}
     return {"status": "ready", "selected_version": selected, "source_commits": sorted(source_commits),
             "days": sorted(wanted), "successful": False, "note": "Preflight only; metric replay execution is not implemented in this candidate."}
 

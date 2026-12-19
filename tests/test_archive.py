@@ -3,16 +3,30 @@ from __future__ import annotations
 import gzip
 import json
 import shutil
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from orca_ops.archive import ArchiveError, archive_eligible, default_ledger_path, init_archive_schema, replay_preflight
+from orca_ops.archive import ArchiveError, _validate_windows_acl, archive_eligible, default_ledger_path, init_archive_schema, replay_preflight
 from orca_ops.cli import main
 from orca_ops.storage import init_db, rows, upsert_observations
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def mocked_restricted_windows_acl(monkeypatch):
+    import orca_ops.archive as archive_module
+
+    current, system, admins = "S-1-5-21-1", "S-1-5-18", "S-1-5-32-544"
+    monkeypatch.setattr(archive_module, "_windows_acl_snapshot", lambda _path: {
+        "currentSid": current, "ownerSid": current, "protected": True,
+        "access": [{"sid": sid, "inherited": False, "type": "Allow", "rights": 0x1F01FF}
+                   for sid in (current, system, admins)]})
+    monkeypatch.setattr(archive_module, "_validate_windows_acl", lambda _path: None)
 
 
 def test_default_ledger_path_uses_per_user_root_when_configured(monkeypatch, tmp_path):
@@ -22,7 +36,7 @@ def test_default_ledger_path_uses_per_user_root_when_configured(monkeypatch, tmp
 
 def _config(tmp_path: Path) -> Path:
     config = tmp_path / "config"
-    config.mkdir()
+    config.mkdir(exist_ok=True)
     for name in ("plans.toml", "metrics.toml", "acceptance.toml"):
         shutil.copyfile(ROOT / "config" / name, config / name)
     return config
@@ -55,7 +69,8 @@ def test_archive_writes_compressed_contract_and_removes_only_expired_rows(tmp_pa
     db.close()
     checked = replay_preflight(tmp_path / "archive", start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
                                executable_commit=doc["source_commit"])
-    assert checked["status"] == "ready" and checked["successful"] is False
+    assert checked["status"] == "unavailable_version" and checked["successful"] is False
+    assert "dependency artifacts" in checked["reason"]
 
 
 def test_archive_allowlist_failure_keeps_entire_hot_batch(tmp_path):
@@ -66,7 +81,7 @@ def test_archive_allowlist_failure_keeps_entire_hot_batch(tmp_path):
                          as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
     db = init_db(db_path)
     assert len(rows(db, "observations")) == 1 and len(rows(db, "collection_attempts")) == 1
-    assert not (tmp_path / "archive").exists()
+    assert not list((tmp_path / "archive").glob("*.jsonl.gz"))
     db.close()
 
 
@@ -132,3 +147,71 @@ def test_archive_schema_contract_is_idempotently_initialized(tmp_path):
     init_archive_schema(db)
     assert db.execute("SELECT contract_version FROM archive_contract WHERE singleton=1").fetchone()[0] == 1
     db.close()
+
+
+def test_archive_delete_failure_leaves_hot_rows_and_retry_reconciles_orphan(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    db = sqlite3.connect(db_path)
+    db.execute("CREATE TRIGGER stop_archive_delete BEFORE DELETE ON observations BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+    db.commit()
+    db.close()
+    archive = tmp_path / "archive"
+    with pytest.raises(sqlite3.IntegrityError):
+        archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert len(rows(init_db(db_path), "observations")) == 1
+    db = sqlite3.connect(db_path)
+    db.execute("DROP TRIGGER stop_archive_delete")
+    db.commit()
+    db.close()
+    assert archive_eligible(db_path, _config(tmp_path), archive,
+                             as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))["rows_archived"] == 2
+    assert rows(init_db(db_path), "observations") == []
+
+
+def test_concurrent_archives_serialize_manifest_and_deletion(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    config = _config(tmp_path)
+    archive = tmp_path / "archive"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outputs = list(pool.map(lambda _: archive_eligible(db_path, config, archive,
+                         as_of=datetime(2020, 3, 1, tzinfo=timezone.utc)), range(2)))
+    assert sum(item["rows_archived"] for item in outputs) == 2
+    manifest = json.loads((archive / "manifest-v1.json").read_text(encoding="utf-8"))
+    assert len(manifest["shards"]) == 1
+
+
+def test_replay_malformed_json_shape_is_integrity_failure(tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "manifest-v1.json").write_text("[]", encoding="utf-8")
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z")
+    assert result == {"status": "integrity_failed", "missing": [], "successful": False}
+
+
+def test_reparse_path_is_rejected(tmp_path):
+    from orca_ops.archive import _canonical_directory
+
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "jump"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    with pytest.raises(ArchiveError, match="reparse"):
+        _canonical_directory(link, allow_missing=False)
+
+
+def test_existing_broad_windows_acl_fails_closed(monkeypatch, tmp_path):
+    import orca_ops.archive as archive_module
+
+    current, system, admins, broad = "S-1-5-21-1", "S-1-5-18", "S-1-5-32-544", "S-1-1-0"
+    monkeypatch.setattr(archive_module.os, "name", "nt")
+    monkeypatch.setattr(archive_module, "_windows_acl_snapshot", lambda _path: {
+        "currentSid": current, "ownerSid": current, "protected": True,
+        "access": [{"sid": sid, "inherited": False, "type": "Allow", "rights": 0x1F01FF}
+                   for sid in (current, system, admins, broad)]})
+    with pytest.raises(ArchiveError, match="ACL is not restricted"):
+        _validate_windows_acl(tmp_path)
