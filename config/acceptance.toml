@@ -1,12 +1,14 @@
-version = "1.0"
+version = "1.1"
 
 [[acceptance]]
 id = "AC-PILOT-01"
-version = 1
+version = 2
 applies_to = { automation_id = "a87c384f-8137-4c31-bac7-71e76963b2de" }
 on_missing_field = "NOT_RUN"
 checks = [
   { id = "status-completed", method = "field_eq", field = "status", value = "completed" },
   { id = "snapshot-complete", method = "field_eq", field = "outputSnapshot.truncated", value = false },
+  { id = "day-data-read", method = "field_eq", field = "outputSnapshot.dayDataRead", value = true },
+  { id = "delivery-complete", method = "field_eq", field = "outputSnapshot.deliveryComplete", value = true },
   { id = "no-error", method = "field_falsy", field = "error" },
 ]
