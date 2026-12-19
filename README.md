@@ -1,4 +1,6 @@
-# orca-ops
+# Orca Bot 运行质量与持续改进体系
+
+**项目简称**：Orca BotOps · **项目代号**：orca-ops / ORCA-OPS-ARCH-001
 
 **ORCA-OPS-ARCH-001 V1.3.1 · 自我运营与进化体系架构基线 · MVP 实现**
 

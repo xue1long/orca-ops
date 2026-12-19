@@ -1,5 +1,6 @@
 # 任务书：M1 垂直切片 1 —— 从 Orca Automation 采集到 A01 与只读报告
 
+**项目名称**：Orca Bot 运行质量与持续改进体系（Orca BotOps）
 **项目**：orca-ops（`D:\5-Project\orca-ops`，基线 ORCA-OPS-ARCH-001 V1.3.1）
 **执行体**：开发部　**上游**：研发秘书办（基线与 M0 盘点已定稿）
 **基线**：`docs/baseline/ORCA-OPS-ARCH-001_V1.3.1_架构基线_MVP正文_2026-12-18.md` 与附件 A–D（**开工前必读**）
