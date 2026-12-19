@@ -309,6 +309,40 @@ def test_t02_delivery_fields_survive_cli_archive_and_versioned_replay(
     assert (run_checks["day-data-read"] == "PASS" and run_checks["delivery-complete"] == "PASS") is (expected == "PASS")
 
 
+def test_t02_json_content_bridge_archives_only_boolean_projection(tmp_path, capsys):
+    from orca_ops.adapters.orca_cli import project_run
+
+    data_root = tmp_path / "bridge-archive"
+    db_path = data_root / "data" / "ledger.sqlite"
+    db_path.parent.mkdir(parents=True)
+    db = init_db(db_path)
+    raw_run = {
+        "id": "bridge-archive-run", "automationId": "a87c384f-8137-4c31-bac7-71e76963b2de",
+        "scheduledFor": "2020-01-02T01:00:00Z", "startedAt": "2020-01-02T01:01:00Z",
+        "status": "completed", "trigger": "scheduled",
+        "outputSnapshot": {"truncated": False,
+                            "content": '{"dayDataRead":false,"deliveryComplete":false}'},
+    }
+    projected = project_run(raw_run)
+    upsert_observations(db, [{**projected, "source_id": "run:bridge-archive-run",
+                              "observed_at": "2020-01-02T01:01:00Z"}])
+    db.execute("INSERT INTO collection_attempts VALUES(?,?,?,?,?,?,?)",
+               ("prior-day", "a1", "2020-01-01T12:00:00Z", 1, 0, 0, 1))
+    db.commit()
+    saved = json.loads(rows(db, "observations")[0]["payload_json"])
+    assert saved["outputSnapshot"]["dayDataRead"] is False
+    assert saved["outputSnapshot"]["deliveryComplete"] is False
+    assert "content" not in saved["outputSnapshot"]
+    db.close()
+
+    assert main(["--config-dir", str(ROOT / "config"), "archive", "--data-root", str(data_root), "--json"]) == 0
+    capsys.readouterr()
+    archived = gzip.decompress((data_root / "data" / "archive" / "2020-01-02.jsonl.gz").read_bytes()).decode()
+    assert '\\"dayDataRead\\":false' in archived
+    assert '\\"deliveryComplete\\":false' in archived
+    assert "content" not in archived
+
+
 def test_timezone_values_require_supported_zoneinfo(tmp_path):
     from orca_ops.archive import _safe_projected_value
     from orca_ops.cli import _project_report_model

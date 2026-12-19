@@ -84,6 +84,32 @@ def _project_nested(record: Any, allowed: tuple[str, ...]) -> dict[str, Any] | N
     return {key: record[key] for key in allowed if key in record}
 
 
+def _delivery_facts_from_content(content: Any) -> dict[str, bool] | None:
+    """Accept only a complete, exact JSON object of the two delivery booleans."""
+    if not isinstance(content, str):
+        return None
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value: str) -> None:
+        raise ValueError("non-standard JSON constant")
+
+    try:
+        value = json.loads(content, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if (type(value) is not dict or set(value) != {"dayDataRead", "deliveryComplete"} or
+            any(type(value[key]) is not bool for key in value)):
+        return None
+    return value
+
+
 def project_run(record: dict[str, Any]) -> dict[str, Any]:
     """Project a run using per-object allowlists; body and arbitrary text never pass through."""
     projected = {key: record[key] for key in FIELDS_RUN if key in record}
@@ -93,6 +119,13 @@ def project_run(record: dict[str, Any]) -> dict[str, Any]:
                          ("error", FIELDS_ERROR), ("usage", FIELDS_USAGE)):
         if key in record:
             projected[key] = _project_nested(record[key], allowed)
+    source_snapshot = record.get("outputSnapshot")
+    if isinstance(source_snapshot, dict):
+        delivery_facts = _delivery_facts_from_content(source_snapshot.get("content"))
+        if delivery_facts is not None:
+            snapshot = projected.setdefault("outputSnapshot", {})
+            for key, value in delivery_facts.items():
+                snapshot.setdefault(key, value)
     for key in ("providerSessionId", "attribution"):
         if key in record and record[key] is not None:
             raw = json.dumps(record[key], sort_keys=True, separators=(",", ":")).encode("utf-8")
