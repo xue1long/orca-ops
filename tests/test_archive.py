@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from orca_ops.archive import ArchiveError, _validate_windows_acl, archive_eligible, default_ledger_path, init_archive_schema, replay_preflight
+from orca_ops.archive import ArchiveError, _current_windows_sid, _validate_windows_acl, _windows_acl_snapshot, archive_eligible, default_ledger_path, init_archive_schema, replay_preflight
 from orca_ops.cli import main
 from orca_ops.storage import init_db, rows, upsert_observations
 
@@ -170,6 +170,30 @@ def test_archive_delete_failure_leaves_hot_rows_and_retry_reconciles_orphan(tmp_
     assert rows(init_db(db_path), "observations") == []
 
 
+def test_orphan_recovery_rejects_tampered_config_records(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    db = sqlite3.connect(db_path)
+    db.execute("CREATE TRIGGER stop_archive_delete BEFORE DELETE ON observations BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+    db.commit()
+    db.close()
+    config = _config(tmp_path)
+    archive = tmp_path / "archive"
+    with pytest.raises(sqlite3.IntegrityError):
+        archive_eligible(db_path, config, archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    shard = archive / "2020-01-02.jsonl.gz"
+    doc = json.loads(gzip.decompress(shard.read_bytes()))
+    doc["records"][-1]["value"] = {"tampered": "yes"}
+    shard.write_bytes(gzip.compress(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()))
+    db = sqlite3.connect(db_path)
+    db.execute("DROP TRIGGER stop_archive_delete")
+    db.commit()
+    db.close()
+    with pytest.raises(ArchiveError, match="orphan archive shard"):
+        archive_eligible(db_path, config, archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert len(rows(init_db(db_path), "observations")) == 1
+
+
 def test_concurrent_archives_serialize_manifest_and_deletion(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     _seed(db_path)
@@ -181,6 +205,19 @@ def test_concurrent_archives_serialize_manifest_and_deletion(tmp_path):
     assert sum(item["rows_archived"] for item in outputs) == 2
     manifest = json.loads((archive / "manifest-v1.json").read_text(encoding="utf-8"))
     assert len(manifest["shards"]) == 1
+
+
+def test_concurrent_first_time_schema_initialization_on_empty_ledger(tmp_path):
+    db_path = tmp_path / "empty.sqlite"
+    sqlite3.connect(db_path).close()
+    config = _config(tmp_path)
+    archive = tmp_path / "archive"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: archive_eligible(db_path, config, archive), range(2)))
+    assert [result["rows_archived"] for result in results] == [0, 0]
+    db = sqlite3.connect(db_path)
+    assert db.execute("SELECT contract_version FROM archive_contract WHERE singleton=1").fetchone()[0] == 1
+    db.close()
 
 
 def test_replay_malformed_json_shape_is_integrity_failure(tmp_path):
@@ -226,7 +263,7 @@ def test_existing_broad_windows_acl_fails_closed(monkeypatch, tmp_path):
         _validate_windows_acl(tmp_path)
 
 
-@pytest.mark.parametrize("filename", ["manifest-v1.json", "2020-01-02.jsonl.gz"])
+@pytest.mark.parametrize("filename", ["manifest-v1.json", "2020-01-02.jsonl.gz", "ledger.sqlite"])
 def test_existing_broad_file_dacl_fails_closed(monkeypatch, tmp_path, filename):
     file_path = tmp_path / filename
     file_path.write_bytes(b"fixture")
@@ -252,6 +289,18 @@ def test_created_explicit_principal_acl_model_passes_validator(monkeypatch, tmp_
     _validate_windows_acl(file_path)
 
 
+@pytest.mark.skipif(__import__("os").name != "nt", reason="native Windows security APIs")
+def test_native_windows_acl_snapshot_reads_current_token_and_temp_directory(tmp_path, monkeypatch):
+    monkeypatch.undo()
+    sid = _current_windows_sid()
+    snapshot = _windows_acl_snapshot(tmp_path)
+    assert sid.startswith("S-")
+    assert snapshot["currentSid"] == sid
+    assert snapshot["ownerSid"].startswith("S-")
+    assert isinstance(snapshot["protected"], bool)
+    assert isinstance(snapshot["access"], list)
+
+
 def test_invalid_utc_day_entry_is_integrity_failure(tmp_path):
     archive = tmp_path / "archive"
     archive.mkdir()
@@ -260,3 +309,17 @@ def test_invalid_utc_day_entry_is_integrity_failure(tmp_path):
     (archive / "manifest-v1.json").write_text(json.dumps({"contract_version": 1, "shards": [item]}), encoding="utf-8")
     result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z")
     assert result["status"] == "integrity_failed"
+
+
+def test_archive_validates_ledger_file_acl_before_sqlite_access(tmp_path, monkeypatch):
+    import orca_ops.archive as archive_module
+
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    seen = []
+    real_validator = _validate_windows_acl
+    monkeypatch.setattr(archive_module, "_validate_windows_acl",
+                        lambda path, **kwargs: (seen.append(Path(path)), real_validator(path, **kwargs))[1])
+    archive_eligible(db_path, _config(tmp_path), tmp_path / "archive",
+                      as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert db_path in seen

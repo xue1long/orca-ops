@@ -73,14 +73,24 @@ def _windows_acl_snapshot(path: Path) -> dict[str, Any]:
     descriptor = ctypes.c_void_p()
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi.GetSecurityDescriptorControl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
+    advapi.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
     get_info = advapi.GetNamedSecurityInfoW
     get_info.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     get_info.restype = wintypes.DWORD
+    advapi.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int]
+    advapi.GetAclInformation.restype = wintypes.BOOL
+    advapi.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    advapi.GetAce.restype = wintypes.BOOL
     error = get_info(str(path), 1, 0x1 | 0x4, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor))
     if error:
         raise OSError(error, "GetNamedSecurityInfoW failed")
     try:
-        control = wintypes.DWORD()
+        control = wintypes.WORD()
         revision = wintypes.DWORD()
         if not advapi.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -122,7 +132,20 @@ def _current_windows_sid() -> str:
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     token = wintypes.HANDLE()
-    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    process = kernel.GetCurrentProcess()
+    if not advapi.OpenProcessToken(process, 0x0008, ctypes.byref(token)):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         needed = wintypes.DWORD()
@@ -301,6 +324,8 @@ def archive_eligible(db_path: str | Path, config_dir: str | Path, archive_dir: s
     db_path = _canonical_directory(Path(db_path), allow_missing=True)
     if db_path.exists():
         _validate_directory(db_path.parent, root if db_path.parent.is_relative_to(root) else db_path.parent)
+        if os.name == "nt":
+            _validate_windows_acl(db_path, kind="SQLite ledger file")
     return _archive_eligible_locked(db_path, config_dir, archive_dir, as_of=as_of)
 
 
@@ -339,6 +364,7 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
             candidates.setdefault(shard_day, []).append({"kind": "row", "table": table, "value": {key: row.get(key) for key in fields}})
             ids.setdefault(table, []).append((fields[0], row[fields[0]]))
     if not candidates:
+        db.commit()
         db.close()
         return {"status": "ok", "shards": [], "rows_archived": 0, "cutoff_utc": cutoff.isoformat()}
     archive_dir.mkdir(parents=True, exist_ok=True)
@@ -376,14 +402,24 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
                 with gzip.open(destination, "rb") as stream:
                     existing = json.loads(stream.read(256 * 1024 * 1024 + 1))
                 existing_rows = [record for record in existing.get("records", []) if record.get("kind") == "row"]
-                if not isinstance(existing, dict) or existing.get("utc_day") != day or existing_rows != records:
+                if (not isinstance(existing, dict) or existing.get("contract_version") != CONTRACT_VERSION or
+                        existing.get("metadata_only") is not True or existing.get("utc_day") != day or
+                        not isinstance(existing.get("source_commit"), str) or not existing["source_commit"] or
+                        existing.get("records") != records + config_records or existing_rows != records):
                     raise ArchiveError("orphan archive shard does not match retained hot rows")
             except (OSError, EOFError, gzip.BadGzipFile, json.JSONDecodeError, AttributeError):
                 raise ArchiveError("orphan archive shard cannot be safely reconciled; hot rows retained") from None
             digest = hashlib.sha256(gzip.decompress(destination.read_bytes())).hexdigest()
+            prior_entry = next((item for item in prior_shards if item.get("utc_day") == day), None)
+            compressed_digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+            if prior_entry is not None and (prior_entry.get("shard") != name or prior_entry.get("sha256") != digest or
+                                            prior_entry.get("compressed_sha256") != compressed_digest or
+                                            prior_entry.get("row_count") != len(records) or
+                                            prior_entry.get("source_commit") != existing["source_commit"]):
+                raise ArchiveError("manifest entry does not match retained shard; hot rows retained")
             marker_rows.append({"shard": name, "contract_version": CONTRACT_VERSION, "utc_day": day,
                                 "source_commit": existing.get("source_commit", commit), "sha256": digest,
-                                "compressed_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+                                "compressed_sha256": compressed_digest,
                                 "row_count": len(records), "record_types": sorted({item["table"] for item in records}),
                                 "config_hashes": {item["name"]: item["sha256"] for item in config_records}})
             shard_results.append({"shard": name, "sha256": digest, "rows": len(records)})
