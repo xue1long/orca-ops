@@ -31,7 +31,7 @@ def window_bounds(window: str) -> tuple[datetime, datetime]:
 
 
 def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str, Any] | None = None, *, window: str = "unspecified", as_of: str | None = None) -> dict[str, Any]:
-    if metric_id not in {"A01", "A02", "A04"}:
+    if metric_id not in {"A01", "A02", "A04", "A07"}:
         raise MetricError(f"unknown or unimplemented metric_id: {metric_id}")
     definition = definition or {"version": "1.0", "minimum_sample": 1}
     start, end = window_bounds(window)
@@ -77,7 +77,7 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
                                            and item.get("planned", 1) and not item.get("pending", 0)
                                            and item.get("status") not in {"expected", "fired", "skipped_precheck", "missed", "unknown"}],
     }
-    if metric_id == "A01":
+    if metric_id in {"A01", "A07"}:
         for reason, excluded in exclusion_groups.items():
             if excluded:
                 exclusions.append({"reason": reason, "count": len(excluded),
@@ -86,9 +86,13 @@ def evaluate(metric_id: str, results: list[dict[str, Any]], definition: dict[str
         d = len(relevant)
     if metric_id == "A02":
         unknown = 0
+    if metric_id == "A07":
+        n = sum(item.get("status") == "unknown" for item in relevant)
+        # Unknown is the measured outcome for A07, not missing metric input.
+        unknown = n
     if d == 0:
         status, n_value, d_value = "N/A", None, 0
-    elif unknown:
+    elif unknown and metric_id != "A07":
         status, n_value, d_value = "unknown", None, d
     elif d < int(definition.get("minimum_sample", 1)):
         status, n_value, d_value = "INSUFFICIENT_BASELINE", n, d

@@ -678,6 +678,27 @@ def test_slice2_a04_predicate_stays_metadata_only_and_emits_explicit_missing():
     assert blocked["verdict"] == "BLOCKED" and blocked["checks"][1]["result"] == "BLOCKED"
 
 
+def test_a07_counts_unknown_occurrences_separately_from_known_failures():
+    got = evaluate("A07", [
+        {"status": "unknown", "scheduled_at": "2026-12-19T01:00:00Z", "evidence_ref": "slot:unknown"},
+        {"status": "missed", "scheduled_at": "2026-12-19T02:00:00Z", "evidence_ref": "slot:missed"},
+        {"status": "skipped_precheck", "scheduled_at": "2026-12-19T03:00:00Z", "evidence_ref": "slot:skipped"},
+        {"status": "expected", "scheduled_at": "2026-12-19T04:00:00Z", "pending": 1},
+        {"status": "unknown", "scheduled_at": "2026-12-19T05:00:00Z", "occurrence_kind": "manual"},
+    ], {"version": "1.0", "minimum_sample": 1}, window="2026-12-19 UTC")
+    assert (got["n"], got["d"], got["status"], got["unknown_count"]) == (1, 3, "n/d", 1)
+    assert got["evidence_refs"] == ["slot:missed", "slot:skipped", "slot:unknown"]
+
+
+def test_a07_zero_and_insufficient_denominators_keep_standard_metric_statuses():
+    empty = evaluate("A07", [], {"version": "1.0"}, window="2026-12-19 UTC")
+    insufficient = evaluate("A07", [
+        {"status": "unknown", "scheduled_at": "2026-12-19T01:00:00Z"},
+    ], {"version": "1.0", "minimum_sample": 2}, window="2026-12-19 UTC")
+    assert (empty["n"], empty["d"], empty["status"]) == (None, 0, "N/A")
+    assert (insufficient["n"], insufficient["d"], insufficient["status"]) == (1, 1, "INSUFFICIENT_BASELINE")
+
+
 def test_slice2_invalid_predicate_config_has_no_ledger_side_effect(tmp_path, capsys):
     config = tmp_path / "config"
     config.mkdir()
@@ -762,6 +783,27 @@ def test_slice2_a04_cli_counts_due_pass_predicate_from_real_ledger(tmp_path, cap
     config_dir.joinpath("acceptance.toml").write_text('''version = "1.0"\n[[acceptance]]\nid = "test"\nversion = 1\napplies_to = { automation_id = "a1" }\non_missing_field = "NOT_RUN"\nchecks = [\n  { id = "status", method = "field_eq", field = "status", value = "completed" },\n  { id = "snapshot", method = "field_eq", field = "outputSnapshot.truncated", value = false },\n  { id = "no-error", method = "field_falsy", field = "error" },\n]\n''', encoding="utf-8")
     got = _run_cli_metric(db_path, "A04", capsys, config_dir)
     assert (got["n"], got["d"], got["status"]) == (1, 1, "n/d")
+
+
+def test_a07_cli_evaluates_unknown_occurrences_from_real_ledger(tmp_path, capsys):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    base = {"automation_id": "a1", "schedule_revision": "1", "timezone": "UTC",
+        "occurrence_kind": "scheduled", "scheduled_at": "2026-12-19T09:00:00+00:00",
+        "due_at": "2026-12-19T09:00:00+00:00", "grace_until": "2026-12-19T09:05:00+00:00",
+        "late": 0, "pending": 0, "planned": 1}
+    upsert_occurrences(db, [
+        {**base, "occurrence_key": "unknown-slot", "status": "unknown", "evidence_ref": None},
+        {**base, "occurrence_key": "missed-slot", "scheduled_at": "2026-12-19T10:00:00+00:00",
+         "due_at": "2026-12-19T10:00:00+00:00", "grace_until": "2026-12-19T10:05:00+00:00",
+         "status": "missed", "evidence_ref": None},
+    ])
+    db.close()
+    got = _run_cli_metric(db_path, "A07", capsys)
+    assert (got["metric_id"], got["n"], got["d"], got["status"]) == ("A07", 1, 2, "n/d")
+    assert main(["--db", str(db_path), "report"]) == 0
+    report = capsys.readouterr().out
+    assert "### A07" in report and "- n/d: 1/2" in report and "- Unknown: 1" in report
 
 
 def test_slice2_markdown_literal_lint_self_proves_rules():
