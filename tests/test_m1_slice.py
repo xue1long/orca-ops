@@ -18,6 +18,13 @@ from orca_ops.storage import append_collection_attempts
 ROOT = Path(__file__).parents[1]
 
 
+@pytest.fixture(autouse=True)
+def isolated_ledger_acl_fixture(monkeypatch):
+    """M1 regression tests use isolated temp ledgers, never production ACLs."""
+    import orca_ops.archive as archive_module
+    monkeypatch.setattr(archive_module, "_validate_windows_acl", lambda _path, **_kwargs: None)
+
+
 def _markdown_literal_violations(source):
     """Return Markdown path/string literals found anywhere in test source."""
     import ast

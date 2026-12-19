@@ -6,12 +6,13 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
 
+from .archive import open_ledger
+
 
 def init_db(path: str | Path) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
-    db.row_factory = sqlite3.Row
+    db = open_ledger(path)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS observations (
       source_id TEXT PRIMARY KEY, automation_id TEXT NOT NULL, observed_at TEXT NOT NULL,
