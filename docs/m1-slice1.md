@@ -43,7 +43,7 @@ report `--json` 的 `model` 是 Markdown 的超集，只多纯结构字段（fre
 
 采集 runs 会按 `nextCursor` 跟取全部页面并按 run ID 去重；无 ID 记录按投影内容的规范化哈希去重。结果记录真实 `pages_fetched`。若接口仍报告截断、缺少后续 cursor 或 cursor 异常，保留 `truncated=true`，报告显示页数并提示 A01 数据可能不完整。
 
-完整性按每个计划槽位判断：候选为同 automation 且 `observed_at >= grace_until` 的观测。候选为空时为 `unknown`；候选中只要存在一条 `truncated=0` 的完整观测，且槽位没有匹配 run，就判 `missed`；候选全被截断时为 `unknown`。取证依据优先选时间最新的完整观测；若没有完整观测，则选最新的截断观测作为 `unknown` 的依据。观测行保存所用 `completeness_observed_at` 和 `completeness_truncated`，报告逐槽位显示依据时间/状态；数据库列是截断状态唯一真值，payload 中的同名值不参与判定。
+完整性按每个计划槽位判断：候选为同 automation 且 `observed_at >= grace_until` 的采集尝试。候选为空时为 `unknown`；候选中只要存在一条 `truncated=0` 的完整采集尝试，且槽位没有匹配 run，就判 `missed`；候选全被截断时为 `unknown`。取证依据优先选时间最新的完整采集尝试；若没有完整采集尝试，则选最新的截断采集尝试作为 `unknown` 的依据。occurrence 行保存所用 `completeness_observed_at` 和 `completeness_truncated`，报告逐槽位显示依据时间/状态；数据库列是截断状态唯一真值，payload 中的同名值不参与判定。
 
 对账遇到无法解析的 observation payload 时继续处理其他观测，但将该行按数据库中的 automation ID 和时间作为截断/未知完整性证据，避免把损坏记录造成的缺 run 误判为 missed。损坏行条数及 automation ID 列表以 `observation_parse_failures` / `parse_failure_automation_ids` 结构化呈现在 `doctor --json` 与报告中；报告 Markdown 显示失败条数与 ID。
 
