@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 import uuid
@@ -19,7 +20,7 @@ from .ops.acceptance import evaluate_predicate
 from .ops.reconciler import build_expected_occurrences
 from .ops.report import render
 from .storage import append_collection_attempts, init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
-from .archive import ArchiveError, archive_eligible, default_data_root, default_ledger_path, open_ledger, prepare_data_root, replay_preflight
+from .archive import ArchiveError, CLOSED_ENUMS, ID_RE, archive_eligible, default_data_root, default_ledger_path, open_ledger, prepare_data_root, replay_preflight
 
 
 def _readonly_db(path: Path) -> sqlite3.Connection | None:
@@ -144,24 +145,110 @@ def _project_report_model(raw: dict[str, Any]) -> dict[str, Any]:
     """Allowlist synthetic report input too, so fixture data cannot echo arbitrary text."""
     freshness_fields = ("n", "d", "ratio", "last_success", "coverage", "quality", "truncated", "pages_fetched", "observation_parse_failures", "parse_failure_automation_ids", "collection_failures", "collection_failure_automation_ids")
     metric_fields = ("metric_id", "metric_version", "window", "n", "d", "status", "as_of", "evidence_refs", "exclusions", "exclusion_count", "unknown_count", "not_run_count", "blocked_count", "checks")
-    model = {"as_of": raw.get("as_of", "unknown"),
-            "freshness": {key: raw["freshness"][key] for key in freshness_fields if key in raw.get("freshness", {})},
-            "metrics": [{key: metric[key] for key in metric_fields if key in metric} for metric in raw.get("metrics", []) if isinstance(metric, dict)],
-            "occurrence_summary": [{key: item[key] for key in ("automation_id", "generated", "fired", "skipped_precheck", "missed", "pending", "unknown") if key in item} for item in raw.get("occurrence_summary", []) if isinstance(item, dict)],
-            "additional_runs": [{key: item[key] for key in ("automation_id", "evidence_ref", "occurrence_kind", "status") if key in item} for item in raw.get("additional_runs", []) if isinstance(item, dict)]}
+    missing: set[str] = set()
+    def keep(source: dict[str, Any], fields: tuple[str, ...], prefix: str) -> dict[str, Any]:
+        result = {}
+        for key in fields:
+            if key not in source:
+                continue
+            value = source[key]
+            safe = _safe_report_value(key, value)
+            if safe is None and value is not None:
+                missing.add(f"report.{prefix}.{key}")
+            else:
+                result[key] = safe
+        return result
+    model = {"as_of": _safe_report_value("as_of", raw.get("as_of", "unknown")),
+            "freshness": keep(raw.get("freshness", {}), freshness_fields, "freshness"),
+            "metrics": [keep(metric, tuple(key for key in metric_fields if key != "checks"), f"metrics.{index}") for index, metric in enumerate(raw.get("metrics", [])) if isinstance(metric, dict)],
+            "occurrence_summary": [keep(item, ("automation_id", "generated", "fired", "skipped_precheck", "missed", "pending", "unknown"), f"occurrence_summary.{index}") for index, item in enumerate(raw.get("occurrence_summary", [])) if isinstance(item, dict)],
+            "additional_runs": [keep(item, ("automation_id", "evidence_ref", "occurrence_kind", "status"), f"additional_runs.{index}") for index, item in enumerate(raw.get("additional_runs", [])) if isinstance(item, dict)]}
     for metric, original in zip(model["metrics"], [item for item in raw.get("metrics", []) if isinstance(item, dict)]):
+        if isinstance(original.get("exclusions"), list):
+            exclusions = []
+            for index, item in enumerate(original["exclusions"]):
+                if not isinstance(item, dict):
+                    missing.add(f"report.metrics.exclusions.{index}")
+                    continue
+                projected = {}
+                reason = _safe_report_value("exclusion_reason", item.get("reason"))
+                count = _safe_report_value("count", item.get("count"))
+                refs = _safe_report_value("occurrence_refs", item.get("occurrence_refs"))
+                if reason is not None:
+                    projected["reason"] = reason
+                else:
+                    missing.add(f"report.metrics.exclusions.{index}.reason")
+                if count is not None:
+                    projected["count"] = count
+                if refs is not None:
+                    projected["occurrence_refs"] = refs
+                exclusions.append(projected)
+            metric["exclusions"] = exclusions
         if isinstance(original.get("checks"), list):
-            metric["checks"] = [{key: check[key] for key in ("check_id", "method", "result", "evidence_refs", "note") if key in check}
-                                for check in original["checks"] if isinstance(check, dict)]
+            metric["checks"] = [keep(check, ("check_id", "method", "result", "evidence_refs"), f"metrics.checks.{index}")
+                                 for index, check in enumerate(original["checks"]) if isinstance(check, dict)]
+            for index, check in enumerate(original["checks"]):
+                if isinstance(check, dict) and check.get("note") not in (None, ""):
+                    missing.add(f"report.metrics.checks.{index}.note")
     if "collection" in raw:
         collection_fields = ("pages_fetched", "truncated", "complete", "observation_parse_failures", "parse_failure_automation_ids", "collection_failures", "collection_failure_automation_ids")
-        model["collection"] = {key: raw["collection"][key] for key in collection_fields if key in raw["collection"]}
+        model["collection"] = keep(raw["collection"], collection_fields, "collection")
         if "latest_attempts" in raw["collection"]:
-            model["collection"]["latest_attempts"] = [{key: item[key] for key in ("automation_id", "observed_at", "complete", "truncated", "failed", "pages_fetched") if key in item}
-                                                        for item in raw["collection"]["latest_attempts"] if isinstance(item, dict)]
+            model["collection"]["latest_attempts"] = [keep(item, ("automation_id", "observed_at", "complete", "truncated", "failed", "pages_fetched"), f"collection.latest_attempts.{index}") for index, item in enumerate(raw["collection"]["latest_attempts"]) if isinstance(item, dict)]
     if "completeness_evidence" in raw:
-        model["completeness_evidence"] = [{key: item[key] for key in ("automation_id", "scheduled_at", "status", "completeness_observed_at", "completeness_truncated") if key in item} for item in raw["completeness_evidence"] if isinstance(item, dict)]
+        model["completeness_evidence"] = [keep(item, ("automation_id", "scheduled_at", "status", "completeness_observed_at", "completeness_truncated"), f"completeness_evidence.{index}") for index, item in enumerate(raw["completeness_evidence"]) if isinstance(item, dict)]
+    if raw.get("errors"):
+        missing.add("report.errors")
+    if missing:
+        model["input_completeness"] = "partial_missing_data"
+        model["missing_dependencies"] = sorted(missing)
     return model
+
+
+def _safe_report_value(key: str, value: Any) -> Any | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value if key in {"truncated", "complete", "failed", "completeness_truncated"} else None
+    if isinstance(value, (int, float)):
+        return value if key in {"n", "d", "generated", "fired", "skipped_precheck", "missed", "pending", "unknown", "pages_fetched", "observation_parse_failures", "collection_failures", "unknown_count", "not_run_count", "blocked_count", "exclusion_count", "completeness_truncated", "count"} else None
+    if isinstance(value, list):
+        if key in {"evidence_refs", "parse_failure_automation_ids", "collection_failure_automation_ids", "occurrence_refs"}:
+            return value if all(isinstance(item, str) and ID_RE.fullmatch(item) for item in value) else None
+        return None
+    if not isinstance(value, str):
+        return None
+    if key in {"as_of", "last_success", "observed_at", "scheduled_at", "completeness_observed_at"}:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            try:
+                return datetime.fromisoformat(value).date().isoformat()
+            except ValueError:
+                return None
+        try:
+            _validate_time(value)
+            return value
+        except ValueError:
+            return None
+    if key == "window":
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2} [A-Za-z][A-Za-z0-9_+./-]{0,63}", value):
+            return None
+        try:
+            datetime.fromisoformat(value[:10])
+        except ValueError:
+            return None
+        return value
+    if key == "ratio":
+        return value if re.fullmatch(r"(?:\d+(?:\.\d+)?%|N/A)", value) else None
+    if key in {"quality", "status", "occurrence_kind", "method", "result", "exclusion_reason"}:
+        choices = CLOSED_ENUMS.get(key, set()) | {"fresh", "missing", "truncated", "n/d", "ok", "error", "fired", "missed", "expected", "manual", "scheduled", "retry", "pending_or_in_grace"}
+        return value if value in choices else None
+    if key in {"metric_id", "metric_version", "automation_id", "evidence_ref", "check_id"}:
+        return value if ID_RE.fullmatch(value) else None
+    if key == "occurrence_refs":
+        return [value] if isinstance(value, str) and ID_RE.fullmatch(value) else None
+    if key == "count":
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:

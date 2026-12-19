@@ -37,6 +37,8 @@ CLOSED_ENUMS = {"status": {"completed", "failed", "running", "pending", "fired",
                 "on_missing_field": {"NOT_RUN", "BLOCKED"}}
 TIMESTAMP_FIELDS = {"observed_at", "startedAt", "dispatchedAt", "createdAt", "launchedAt", "scheduledFor", "capturedAt", "scheduled_at", "due_at", "occurred_at", "grace_until", "completeness_observed_at", "as_of"}
 NUMERIC_FIELDS = {"runNumber", "exitCode", "durationMs", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningOutputTokens", "totalTokens", "estimatedCostUsd", "n", "d", "unknown_count", "not_run_count", "blocked_count", "late", "pending", "planned", "truncated", "complete", "failed", "pages_fetched", "completeness_truncated", "version", "schedule_revision", "minimum_sample", "grace_minutes"}
+BOOLEAN_FIELDS = {"enabled", "timedOut", "truncated", "complete", "failed", "pending", "planned", "completeness_truncated"}
+IDENTIFIER_FIELDS = {"id", "automationId", "automation_id", "source_id", "occurrence_key", "occurrence_id", "attempt_id", "result_id", "metric_id", "metric_version", "schedule_revision", "timezone", "workspaceId", "repoId", "hostId", "sessionId", "chatSessionId", "terminalSessionId", "terminalPaneKey", "terminalPtyId", "evidence_ref", "supersedes", "field", "acceptance_predicate_ref", "precheck"}
 FREE_TEXT_OBSERVATION_FIELDS = {"name", "workspaceDisplayName", "message", "title", "content", "path", "sourceContext", "error"}
 
 
@@ -400,25 +402,44 @@ def _project_observation(row: dict[str, Any]) -> tuple[dict[str, Any], list[str]
             missing.add(f"observations.{key}")
         elif safe is not None:
             projected[key] = safe
-    return {**row, "payload_json": json.dumps(projected, ensure_ascii=False, sort_keys=True, separators=(",", ":"))}, sorted(missing)
+    outer = {}
+    for key, value in row.items():
+        if key == "payload_json":
+            continue
+        safe = _safe_projected_value(key, value)
+        if safe is None and value is not None:
+            missing.add(f"observations.{key}")
+        elif safe is not None:
+            outer[key] = safe
+    outer["payload_json"] = json.dumps(projected, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return outer, sorted(missing)
 
 
 def _safe_projected_value(key: str, value: Any) -> Any | None:
-    if value is None or isinstance(value, (bool, int)):
+    if value is None:
         return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    if not isinstance(value, str):
-        raise ArchiveError("sensitive-field/allowlist validation failed; batch retained hot")
     if key in TIMESTAMP_FIELDS:
+        if not isinstance(value, str):
+            return None
         return _stamp(value).isoformat().replace("+00:00", "Z")
     if key in CLOSED_ENUMS:
+        if not isinstance(value, str):
+            return None
         return value if value in CLOSED_ENUMS[key] else None
-    if key.endswith("Hash") and re.fullmatch(r"[0-9a-f]{64}", value):
-        return value
-    if (key in {"id", "automationId", "automation_id", "source_id", "occurrence_key", "occurrence_id", "attempt_id", "result_id", "metric_id", "metric_version", "schedule_revision", "timezone", "workspaceId", "repoId", "hostId", "sessionId", "chatSessionId", "terminalSessionId", "terminalPaneKey", "terminalPtyId", "evidence_ref", "supersedes", "field", "acceptance_predicate_ref", "precheck"}
-            and ID_RE.fullmatch(value)):
-        return value
+    if key in IDENTIFIER_FIELDS:
+        if key == "schedule_revision" and isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return value if isinstance(value, str) and ID_RE.fullmatch(value) else None
+    if key in BOOLEAN_FIELDS:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in {0, 1}:
+            return bool(value)
+        return None
+    if key in NUMERIC_FIELDS:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return value if not isinstance(value, float) or math.isfinite(value) else None
     return None
 
 
@@ -427,7 +448,15 @@ def _project_config(name: str, value: Any) -> tuple[Any, list[str]]:
     if name == "plans.toml":
         projected = []
         for plan in value:
-            item = {key: plan[key] for key in ("automation_id", "schedule_revision", "timezone", "grace_minutes", "acceptance_predicate_ref") if key in plan}
+            item = {}
+            for key in ("automation_id", "schedule_revision", "timezone", "grace_minutes", "acceptance_predicate_ref"):
+                if key not in plan:
+                    continue
+                safe = _safe_projected_value(key, plan[key])
+                if safe is None and plan[key] is not None:
+                    missing.add(f"config.plans.{plan.get('automation_id', 'unknown')}.{key}")
+                else:
+                    item[key] = safe
             try:
                 rule = plan.get("rrule", "")
                 if not re.fullmatch(r"FREQ=(?:HOURLY|DAILY)(?:;BY(?:MINUTE|HOUR)=[0-9]+){0,2}", rule):
@@ -465,7 +494,13 @@ def _project_config(name: str, value: Any) -> tuple[Any, list[str]]:
     if name == "acceptance.toml":
         projected = []
         for predicate in value:
-            item = {key: predicate[key] for key in ("id", "version", "applies_to", "on_missing_field") if key in predicate}
+            item = {key: predicate[key] for key in ("id", "version", "on_missing_field") if key in predicate}
+            applies = predicate.get("applies_to")
+            automation_id = applies.get("automation_id") if isinstance(applies, dict) else None
+            if isinstance(automation_id, str) and ID_RE.fullmatch(automation_id):
+                item["applies_to"] = {"automation_id": automation_id}
+            else:
+                missing.add(f"config.acceptance.{predicate.get('id', 'unknown')}.applies_to.automation_id")
             checks = []
             for check in predicate.get("checks", []):
                 safe = {key: check[key] for key in ("id", "method", "field") if key in check}
@@ -609,7 +644,8 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
             old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if (not isinstance(old_manifest, dict) or old_manifest.get("contract_version") != CONTRACT_VERSION or
                     not isinstance(old_manifest.get("shards"), list) or
-                    any(not isinstance(item, dict) for item in old_manifest["shards"])):
+                    set(old_manifest) - {"contract_version", "generated_at", "cutoff_utc", "application_version", "shards"} or
+                    any(not isinstance(item, dict) or set(item) - {"shard", "contract_version", "utc_day", "source_commit", "sha256", "compressed_sha256", "row_count", "record_types", "config_hashes", "missing_dependencies", "input_completeness"} for item in old_manifest["shards"])):
                 raise ArchiveError("existing manifest requires a compatible contract migration; hot rows retained")
             prior_shards = old_manifest["shards"]
         except (OSError, json.JSONDecodeError):

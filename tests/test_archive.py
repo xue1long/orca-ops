@@ -129,6 +129,87 @@ def test_free_text_is_excluded_and_dependent_replay_is_partial(tmp_path):
     assert "REPORT_SENTINEL" not in json.dumps(report)
 
 
+def test_report_projection_omits_unapproved_text_and_marks_missing(tmp_path, capsys):
+    from orca_ops.cli import _project_report_model
+
+    raw = {"as_of": "2026-12-19T00:00:00Z",
+           "freshness": {"quality": "FRESHNESS_SENTINEL"},
+           "metrics": [{"metric_id": "A01", "metric_version": "1", "window": "WINDOW_SENTINEL",
+                        "n": 1, "d": 2, "status": "n/d", "checks": [{"check_id": "c1", "method": "field_eq",
+                        "result": "PASS", "note": "CHECK_NOTE_SENTINEL"}]}],
+           "errors": ["REPORT_ERROR_SENTINEL"]}
+    projected = _project_report_model(raw)
+    encoded = json.dumps(projected)
+    for sentinel in ("FRESHNESS_SENTINEL", "WINDOW_SENTINEL", "CHECK_NOTE_SENTINEL", "REPORT_ERROR_SENTINEL"):
+        assert sentinel not in encoded
+    assert projected["input_completeness"] == "partial_missing_data"
+    assert "report.metrics.0.window" in projected["missing_dependencies"]
+    assert "report.metrics.checks.0.note" in projected["missing_dependencies"]
+    fixture = tmp_path / "report.json"
+    fixture.write_text(json.dumps(raw), encoding="utf-8")
+    assert main(["report", "--fixture", str(fixture), "--json"]) == 0
+    output = capsys.readouterr().out
+    for sentinel in ("FRESHNESS_SENTINEL", "WINDOW_SENTINEL", "CHECK_NOTE_SENTINEL", "REPORT_ERROR_SENTINEL"):
+        assert sentinel not in output
+    assert "partial_missing_data" in output
+
+
+def test_projection_field_types_and_identifier_syntax_are_strict(tmp_path):
+    from orca_ops.archive import _safe_projected_value
+    from orca_ops.cli import _project_report_model
+
+    for key, value in (("source_id", 42), ("automation_id", True), ("metric_id", 9),
+                       ("status", 1), ("observed_at", 123), ("n", "12"), ("enabled", "true")):
+        assert _safe_projected_value(key, value) is None
+    report = _project_report_model({"metrics": [{"metric_id": 9, "metric_version": "1", "window": "2026-12-19 UTC",
+                                                  "n": "4", "d": 5, "as_of": 123, "status": "n/d"}]})
+    metric = report["metrics"][0]
+    assert "metric_id" not in metric and "n" not in metric and "as_of" not in metric
+    assert metric["d"] == 5 and report["input_completeness"] == "partial_missing_data"
+
+
+def test_source_and_acceptance_automation_ids_are_validated(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    upsert_observations(db, [{"id": "valid-id", "source_id": "SOURCE_ID_SENTINEL with spaces",
+        "automationId": "a1", "observed_at": "2020-01-02T12:00:00Z", "status": "completed"}])
+    db.close()
+    config = _config(tmp_path)
+    acceptance_path = config / "acceptance.toml"
+    acceptance_path.write_text(acceptance_path.read_text(encoding="utf-8").replace(
+        'automation_id = "a87c384f-8137-4c31-bac7-71e76963b2de"',
+        'automation_id = "ACCEPTANCE_ID_SENTINEL with spaces"'), encoding="utf-8")
+    archive = tmp_path / "archive"
+    archive_eligible(db_path, config, archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    shard = gzip.decompress((archive / "2020-01-02.jsonl.gz").read_bytes()).decode()
+    assert "SOURCE_ID_SENTINEL" not in shard and "ACCEPTANCE_ID_SENTINEL" not in shard
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z", current_version=True)
+    assert result["status"] == "partial_missing_data"
+    assert any("source_id" in item for item in result["missing_dependencies"])
+    assert any("applies_to.automation_id" in item for item in result["missing_dependencies"])
+
+
+def test_existing_manifest_unknown_text_key_is_rejected_without_rewrite(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive = tmp_path / "archive"
+    config = _config(tmp_path)
+    archive_eligible(db_path, config, archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    db = init_db(db_path)
+    upsert_observations(db, [{"id": "later", "source_id": "run:later", "automationId": "a1",
+        "observed_at": "2020-01-03T12:00:00Z", "status": "completed"}])
+    db.close()
+    manifest_path = archive / "manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["note"] = "MANIFEST_FREE_TEXT_SENTINEL"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    before = manifest_path.read_bytes()
+    with pytest.raises(ArchiveError, match="compatible contract migration"):
+        archive_eligible(db_path, config, archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert manifest_path.read_bytes() == before
+    assert len(rows(init_db(db_path), "observations")) == 1
+
+
 def test_hot_window_rows_are_not_archived(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     db = init_db(db_path)
