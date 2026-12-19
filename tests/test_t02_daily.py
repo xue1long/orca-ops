@@ -26,6 +26,10 @@ class FixedDateTime(datetime):
         return value.astimezone(tz) if tz else value.replace(tzinfo=None)
 
 
+def _epoch_ms(iso: str) -> int:
+    return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
+
+
 def test_project_run_only_keeps_exact_delivery_booleans_and_drops_body():
     sentinel = "PRIVATE_BODY_SENTINEL"
     projected = project_run({
@@ -61,15 +65,15 @@ def test_pilot_daily_today_window_idempotency_privacy_and_archive(pilot_cli, mon
     config, report_dir, db_path = pilot_cli
     sentinel = "PRIVATE_BODY_SENTINEL"
     records = [
-        {"id": "early", "startedAt": "2026-12-18T15:59:59Z",
+        {"id": "early", "startedAt": _epoch_ms("2026-12-18T15:59:59Z"),
          "outputSnapshot": {"dayDataRead": True, "deliveryComplete": True, "content": sentinel}},
-        {"id": "first", "startedAt": "2026-12-19T00:00:00Z",
+        {"id": "first", "startedAt": _epoch_ms("2026-12-19T00:00:00Z"),
          "outputSnapshot": {"dayDataRead": True, "deliveryComplete": True, "content": sentinel}},
         {"id": "last", "startedAt": "2026-12-19T15:59:59Z",
          "outputSnapshot": {"dayDataRead": False, "deliveryComplete": "yes", "content": sentinel}},
         {"id": "missing", "startedAt": "2026-12-19T15:00:00Z",
          "outputSnapshot": {"truncated": False, "content": sentinel}},
-        {"id": "late", "startedAt": "2026-12-19T16:00:00Z",
+        {"id": "late", "startedAt": _epoch_ms("2026-12-19T16:00:00Z"),
          "outputSnapshot": {"dayDataRead": True, "deliveryComplete": True, "content": sentinel}},
     ]
     projected = [project_run(record) for record in records]
@@ -78,6 +82,7 @@ def test_pilot_daily_today_window_idempotency_privacy_and_archive(pilot_cli, mon
     assert main(args) == 0
     first_result = json.loads(capsys.readouterr().out)
     assert first_result["status"] == "complete" and first_result["runs"] == 3
+    assert first_result["unassigned_runs"] == 0
     assert first_result["dayDataRead"] == {"true": 1, "false": 1, "not_run": 1}
     assert first_result["deliveryComplete"] == {"true": 1, "false": 0, "not_run": 2}
     assert main(args) == 0
@@ -127,6 +132,17 @@ def test_pilot_daily_read_failure_never_reports_complete(pilot_cli, monkeypatch,
     attempts = rows(db, "collection_attempts")
     db.close()
     assert len(attempts) == 1 and attempts[0]["failed"] == 1
+
+
+def test_pilot_daily_invalid_started_at_is_visible_and_not_complete(pilot_cli, monkeypatch, capsys):
+    config, report_dir, db_path = pilot_cli
+    monkeypatch.setattr(cli_module, "collect_runs", lambda _aid: CollectedRuns([
+        project_run({"id": "bad-time", "startedAt": "not-a-timestamp"})], truncated=False, pages_fetched=1))
+    args = ["--config-dir", str(config), "--db", str(db_path), "pilot-daily", "--report-dir", str(report_dir), "--json"]
+    assert main(args) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "partial" and result["unassigned_runs"] == 1
+    assert result["runs"] == 0
 
 
 def test_pilot_daily_ledger_write_failure_never_reports_complete(pilot_cli, monkeypatch, capsys):

@@ -340,19 +340,15 @@ def main(argv: list[str] | None = None) -> int:
                        "timezone": plan["timezone"], "collection_failed": True}, args.json)
                 return 2
             daily_runs = []
+            unassigned_runs = 0
             for run in collected_runs:
-                # Run start is the observed event time; malformed or absent timestamps
-                # cannot be assigned to today's window.
+                # Orca's source contract uses epoch milliseconds; keep ISO timestamps
+                # accepted for existing synthetic and normalized inputs.
                 stamp = run.get("startedAt")
-                if not isinstance(stamp, str):
+                instant = _started_at_datetime(stamp, tz)
+                if instant is None:
+                    unassigned_runs += 1
                     continue
-                try:
-                    parsed_stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                except ValueError:
-                    continue
-                if parsed_stamp.tzinfo is None:
-                    continue
-                instant = parsed_stamp.astimezone(tz)
                 if start <= instant < end:
                     run_id = str(run.get("id") or uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(run, sort_keys=True)))
                     run["id"] = run_id
@@ -372,6 +368,7 @@ def main(argv: list[str] | None = None) -> int:
             markdown = (f"# pilot-hourly 当日日报\n\n"
                         f"- 日期：{day} ({plan['timezone']})\n"
                         f"- 当日 runs：{len(daily_runs)}\n"
+                        f"- 无法按时间归属的 runs：{unassigned_runs}\n"
                         f"- dayDataRead：true {facts['dayDataRead']['true']} / false {facts['dayDataRead']['false']} / NOT_RUN {facts['dayDataRead']['not_run']}\n"
                         f"- deliveryComplete：true {facts['deliveryComplete']['true']} / false {facts['deliveryComplete']['false']} / NOT_RUN {facts['deliveryComplete']['not_run']}\n")
             report_path = args.report_dir / f"pilot-hourly-{day}.md"
@@ -386,12 +383,14 @@ def main(argv: list[str] | None = None) -> int:
             staged = report_path.with_name(report_path.name + ".tmp")
             staged.write_text(markdown, encoding="utf-8")
             staged.replace(report_path)
-            result = {"status": "complete" if not collected_runs.truncated else "partial",
+            complete = not collected_runs.truncated and unassigned_runs == 0
+            result = {"status": "complete" if complete else "partial",
                       "date": day, "timezone": plan["timezone"], "runs": len(daily_runs),
+                      "unassigned_runs": unassigned_runs,
                       "observations_upserted": written, "report": str(report_path),
                       "truncated": bool(collected_runs.truncated), **facts}
             _emit(result, args.json)
-            return 0 if not collected_runs.truncated else 2
+            return 0 if complete else 2
         if args.command == "collect":
             plans = load_plans(config_dir / "plans.toml")
             try:
@@ -592,6 +591,20 @@ def _validate_time(value: str) -> str:
         return parsed.isoformat()
     except ValueError:
         raise ValueError("timestamp is not a valid ISO time") from None
+
+
+def _started_at_datetime(value: Any, tz: ZoneInfo) -> datetime | None:
+    """Parse the documented epoch-millisecond field, retaining ISO compatibility."""
+    try:
+        if type(value) is int:
+            utc_value = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=value)
+            return utc_value.astimezone(tz)
+        if isinstance(value, str):
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed.astimezone(tz) if parsed.tzinfo is not None else None
+    except (OverflowError, ValueError):
+        return None
+    return None
 
 
 def _git_head() -> str | None:
