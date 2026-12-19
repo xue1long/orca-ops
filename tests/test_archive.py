@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from orca_ops.archive import ArchiveError, _current_windows_sid, _validate_windows_acl, _windows_acl_snapshot, archive_eligible, default_ledger_path, init_archive_schema, open_ledger, replay_preflight
+from orca_ops.archive import ArchiveError, _current_windows_sid, _validate_windows_acl, _windows_acl_snapshot, archive_eligible, default_ledger_path, init_archive_schema, open_ledger, replay_current, replay_preflight
 from orca_ops.cli import main
 from orca_ops.storage import init_db, rows, upsert_observations
 
@@ -53,6 +53,63 @@ def _seed(db_path: Path, *, unsafe: bool = False) -> None:
                 ("attempt1", "a1", "2020-01-02T12:00:00Z", 1, 0, 0, 1))
     db.commit()
     db.close()
+
+
+def _replay_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    upsert_observations(db, [{"id": "run1", "source_id": "run:run1", "automationId": "a1",
+        "observed_at": "2020-01-02T12:00:00Z", "scheduledFor": "2020-01-02T12:00:00Z",
+        "startedAt": "2020-01-02T12:00:01Z", "trigger": "scheduled", "status": "completed"}])
+    db.close()
+    config = tmp_path / "replay-config"
+    config.mkdir()
+    (config / "plans.toml").write_text('''version = "1.0"
+[[plan]]
+automation_id = "a1"
+schedule_revision = 1
+timezone = "UTC"
+rrule = "FREQ=DAILY;BYHOUR=12"
+grace_minutes = 0
+acceptance_predicate_ref = "p1"
+''', encoding="utf-8")
+    (config / "metrics.toml").write_text('''[metrics.A01]
+formula = "n / d"
+version = "1.0"
+window = "UTC day"
+missing_rule = "unknown"
+minimum_sample = 1
+''', encoding="utf-8")
+    (config / "acceptance.toml").write_text('''version = "1.0"
+[[acceptance]]
+id = "p1"
+version = 1
+applies_to = { automation_id = "a1" }
+on_missing_field = "NOT_RUN"
+checks = [{ id = "status", method = "field_eq", field = "status", value = "completed" }]
+''', encoding="utf-8")
+    archive = tmp_path / "archive"
+    archive_eligible(db_path, config, archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    # Build a synthetic complete-input shard: the execution contract supports
+    # complete projected metadata even when ordinary prose-heavy configs are partial.
+    shard_path = archive / "2020-01-02.jsonl.gz"
+    document = json.loads(gzip.decompress(shard_path.read_bytes()))
+    document["missing_dependencies"] = []
+    for record in document["records"]:
+        if record["kind"] == "config":
+            record["missing_dependencies"] = []
+    raw = (json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    compressed = gzip.compress(raw, mtime=0)
+    shard_path.write_bytes(compressed)
+    manifest_path = archive / "manifest-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["shards"][0]
+    entry["sha256"] = hashlib.sha256(raw).hexdigest()
+    entry["compressed_sha256"] = hashlib.sha256(compressed).hexdigest()
+    entry["missing_dependencies"] = []
+    entry["input_completeness"] = "complete"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return db_path, config, archive
 
 
 def test_archive_writes_compressed_contract_and_removes_only_expired_rows(tmp_path):
@@ -263,6 +320,51 @@ def test_replay_cli_requires_explicit_current_version_and_exposes_missing(tmp_pa
                    "--end", "2020-01-03T00:00:00Z", "--json"])
     assert result == 2
     assert json.loads(capsys.readouterr().out)["status"] == "incomplete_inputs"
+
+
+def test_current_replay_executes_in_isolated_sqlite_without_mutating_production(tmp_path, capsys):
+    db_path, _config_dir, archive = _replay_fixture(tmp_path)
+    before = db_path.read_bytes()
+    result = replay_current(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                           revision="current:test-revision")
+    assert result["status"] == "replayed" and result["successful"] is True
+    assert result["selected_version"] == "current" and result["revision"] == "current:test-revision"
+    assert result["metric"]["d"] == 1 and result["metric"]["n"] == 1
+    assert result["staged_rows"]["observations"] == 1
+    assert db_path.read_bytes() == before
+    cli_archive = tmp_path / "data" / "archive"
+    cli_archive.parent.mkdir()
+    shutil.copytree(archive, cli_archive)
+    assert main(["replay", "--data-root", str(tmp_path), "--start", "2020-01-02T00:00:00Z",
+                 "--end", "2020-01-03T00:00:00Z", "--current-version", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "replayed"
+    assert db_path.read_bytes() == before
+
+
+def test_historical_replay_is_unavailable_and_cli_does_not_fall_back(tmp_path, capsys, monkeypatch):
+    _db_path, _config_dir, archive = _replay_fixture(tmp_path)
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z")
+    assert result["status"] == "unavailable_version" and result["successful"] is False
+    assert result["selected_version"] == "historical"
+    cli_archive = tmp_path / "data" / "archive"
+    cli_archive.parent.mkdir()
+    shutil.copytree(archive, cli_archive)
+    import orca_ops.cli as cli_module
+    monkeypatch.setattr(cli_module, "replay_current", lambda *args, **kwargs: pytest.fail("current fallback invoked"))
+    assert main(["replay", "--data-root", str(tmp_path), "--start", "2020-01-02T00:00:00Z",
+                 "--end", "2020-01-03T00:00:00Z", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "unavailable_version"
+
+
+def test_current_replay_preserves_partial_missing_computational_inputs(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive = tmp_path / "archive"
+    archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    result = replay_current(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                           revision="current:test-revision")
+    assert result["status"] == "partial_missing_data" and result["successful"] is False
+    assert result["missing_dependencies"]
 
 
 def test_archive_cli_uses_data_root_and_isolates_acl_side_effects(tmp_path, capsys, monkeypatch):

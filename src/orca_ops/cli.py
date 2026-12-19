@@ -20,7 +20,7 @@ from .ops.acceptance import evaluate_predicate
 from .ops.reconciler import build_expected_occurrences
 from .ops.report import render
 from .storage import append_collection_attempts, init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
-from .archive import ArchiveError, CLOSED_ENUMS, ID_RE, archive_eligible, default_data_root, default_ledger_path, open_ledger, prepare_data_root, replay_preflight
+from .archive import ArchiveError, CLOSED_ENUMS, ID_RE, archive_eligible, default_data_root, default_ledger_path, open_ledger, prepare_data_root, replay_current, replay_preflight
 
 
 def _readonly_db(path: Path) -> sqlite3.Connection | None:
@@ -133,6 +133,8 @@ def _build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--start", required=True, help="inclusive ISO timestamp")
     replay.add_argument("--end", required=True, help="exclusive ISO timestamp")
     replay.add_argument("--current-version", action="store_true", help="explicitly select current metric code")
+    replay.add_argument("--metric", default="A01", help="metric to evaluate in an explicit current replay")
+    replay.add_argument("--window", help="business window label; defaults to the UTC start date")
     replay.add_argument("--json", action="store_true")
     return parser
 
@@ -265,10 +267,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "replay":
             root = args.data_root or default_data_root()
-            result = replay_preflight(root / "data" / "archive", start=args.start, end=args.end,
-                                      current_version=args.current_version, executable_commit=_git_head())
+            if args.current_version:
+                revision = f"current:{_git_head() or uuid.uuid4().hex}"
+                result = replay_current(root / "data" / "archive", start=args.start, end=args.end,
+                                        metric_id=args.metric, window=args.window, revision=revision)
+            else:
+                result = replay_preflight(root / "data" / "archive", start=args.start, end=args.end,
+                                          executable_commit=_git_head())
             _emit(result, args.json)
-            return 0 if result.get("status") == "ready" else 2
+            return 0 if result.get("successful") is True else 2
         args.db = args.db or default_ledger_path()
         if args.command in {"collect", "reconcile", "evaluate"} and not explicit_db and __import__("os").environ.get("LOCALAPPDATA"):
             prepare_data_root(default_data_root())

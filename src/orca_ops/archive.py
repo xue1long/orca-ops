@@ -877,6 +877,120 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
             "days": sorted(wanted), "successful": False, "note": "Preflight only; metric replay execution is not implemented in this candidate."}
 
 
+def replay_current(archive_dir: str | Path, *, start: str, end: str, metric_id: str = "A01",
+                   window: str | None = None, revision: str) -> dict[str, Any]:
+    """Execute a current-code replay in a disposable SQLite ledger after full preflight."""
+    checked = replay_preflight(archive_dir, start=start, end=end, current_version=True)
+    if checked.get("status") != "ready":
+        return checked
+
+    # Read only the exact days already covered by preflight. The archived rows and
+    # configs are staged into an isolated DB; no caller ledger or report is opened.
+    records: list[dict[str, Any]] = []
+    root = Path(archive_dir)
+    manifest = json.loads((root / "manifest-v1.json").read_text(encoding="utf-8"))
+    entries = {entry["utc_day"]: entry for entry in manifest["shards"]}
+    for day in checked["days"]:
+        compressed = (root / f"{day}.jsonl.gz").read_bytes()
+        if len(compressed) > 512 * 1024 * 1024:
+            return {"status": "integrity_failed", "days": [day], "successful": False}
+        with gzip.open(root / f"{day}.jsonl.gz", "rb") as stream:
+            raw = stream.read(256 * 1024 * 1024 + 1)
+        entry = entries[day]
+        if len(raw) > 256 * 1024 * 1024:
+            return {"status": "integrity_failed", "days": [day], "successful": False}
+        document = json.loads(raw)
+        if (hashlib.sha256(compressed).hexdigest() != entry["compressed_sha256"] or
+                hashlib.sha256(raw).hexdigest() != entry["sha256"] or
+                document.get("utc_day") != day or document.get("source_commit") != entry["source_commit"] or
+                not isinstance(document.get("records"), list)):
+            return {"status": "integrity_failed", "days": [day], "successful": False}
+        for record in document["records"]:
+            if not isinstance(record, dict) or record.get("kind") not in {"row", "config"}:
+                return {"status": "integrity_failed", "days": [day], "successful": False}
+            if record["kind"] == "row" and (
+                    record.get("table") not in TABLE_FIELDS or not isinstance(record.get("value"), dict) or
+                    set(record["value"]) - set(TABLE_FIELDS[record["table"]])):
+                return {"status": "integrity_failed", "days": [day], "successful": False}
+        records.extend(document["records"])
+    configs = {record["name"]: record["value"] for record in records if record["kind"] == "config"}
+    plans, metric_defs, acceptance_defs = configs["plans.toml"], configs["metrics.toml"], configs["acceptance.toml"]
+    if metric_id not in metric_defs:
+        return {"status": "unavailable_version", "selected_version": "current",
+                "reason": f"metric {metric_id} is absent from archived config", "successful": False}
+
+    import tempfile
+    from .ops.acceptance import evaluate_predicate
+    from .ops.evaluator import evaluate, window_bounds
+    from .ops.reconciler import build_expected_occurrences
+    from .storage import init_db, rows, upsert_metric_results, upsert_occurrences
+
+    replay_window = window or f"{_stamp(start).date().isoformat()} UTC"
+    window_bounds(replay_window)
+    with tempfile.TemporaryDirectory(prefix="orca-ops-replay-") as temporary:
+        db_path = Path(temporary) / "replay.sqlite"
+        db = init_db(db_path)
+        for record in records:
+            if record["kind"] != "row":
+                continue
+            table, value = record["table"], record["value"]
+            columns = TABLE_FIELDS[table]
+            db.execute(f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                       tuple(value.get(column) for column in columns))
+        db.commit()
+
+        observed = []
+        collection = []
+        for item in rows(db, "observations"):
+            try:
+                payload = json.loads(item["payload_json"])
+                observed.append(payload)
+                if not str(item["source_id"]).startswith("run:"):
+                    collection.append({"automation_id": item["automation_id"], "observed_at": item["observed_at"],
+                                       "truncated": bool(item["truncated"])})
+            except (json.JSONDecodeError, TypeError):
+                collection.append({"automation_id": item["automation_id"], "observed_at": item["observed_at"],
+                                   "truncated": True})
+        collection.extend({"automation_id": item["automation_id"], "observed_at": item["observed_at"],
+                           "truncated": bool(item["truncated"])} for item in rows(db, "collection_attempts"))
+        occurrences = build_expected_occurrences(plans, (_stamp(start).isoformat(), _stamp(end).isoformat()), observed,
+                                                  collection_observations=collection)
+        upsert_occurrences(db, occurrences)
+        if metric_id in {"A02", "A04"}:
+            payloads = {}
+            for item in rows(db, "observations"):
+                try:
+                    payload = json.loads(item["payload_json"])
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                payloads[item["source_id"]] = payload
+                if str(item["source_id"]).startswith("run:"):
+                    payloads["orca-run:" + str(item["source_id"])[4:]] = payload
+            predicates = {item["applies_to"]["automation_id"]: item for item in acceptance_defs}
+            enriched = []
+            for occurrence in rows(db, "expected_occurrences"):
+                run = payloads.get(str(occurrence.get("evidence_ref") or ""), {})
+                item = {**occurrence, "run": run}
+                if metric_id == "A04":
+                    predicate = predicates.get(str(occurrence["automation_id"]))
+                    verification = evaluate_predicate(predicate, run, [occurrence["evidence_ref"]]
+                                                      if occurrence.get("evidence_ref") else []) if predicate else None
+                    item["verdict"] = verification["verdict"] if verification else "NOT_RUN"
+                    item["checks"] = verification["checks"] if verification else []
+                enriched.append(item)
+            occurrences = enriched
+        result = evaluate(metric_id, occurrences, metric_defs[metric_id], window=replay_window)
+        if metric_id == "A04":
+            result["checks"] = [check for item in occurrences for check in item.get("checks", [])]
+        result["result_id"] = hashlib.sha256(f"{revision}:{result['result_id']}".encode()).hexdigest()
+        result["revision"] = revision
+        upsert_metric_results(db, [result])
+        staged_rows = {table: len(rows(db, table)) for table in TABLE_FIELDS}
+        db.close()
+    return {"status": "replayed", "selected_version": "current", "revision": revision,
+            "days": checked["days"], "metric": result, "staged_rows": staged_rows, "successful": True}
+
+
 def _days(start: datetime, end: datetime):
     day = start.date()
     while datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc) < end:
