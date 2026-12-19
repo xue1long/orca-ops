@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from orca_ops.archive import ArchiveError, _current_windows_sid, _validate_windows_acl, _windows_acl_snapshot, archive_eligible, default_ledger_path, init_archive_schema, replay_preflight
+from orca_ops.archive import ArchiveError, _current_windows_sid, _validate_windows_acl, _windows_acl_snapshot, archive_eligible, default_ledger_path, init_archive_schema, open_ledger, replay_preflight
 from orca_ops.cli import main
 from orca_ops.storage import init_db, rows, upsert_observations
 
@@ -313,6 +313,17 @@ def test_created_explicit_principal_acl_model_passes_validator(monkeypatch, tmp_
     _validate_windows_acl(file_path)
 
 
+def test_safe_inherited_acl_model_passes_validator(monkeypatch, tmp_path):
+    import orca_ops.archive as archive_module
+
+    current, system, admins = "S-1-5-21-1", "S-1-5-18", "S-1-5-32-544"
+    monkeypatch.setattr(archive_module, "_windows_acl_snapshot", lambda _path: {
+        "currentSid": current, "ownerSid": current, "protected": False,
+        "access": [{"sid": sid, "inherited": True, "type": "Allow", "rights": 0x1F01FF}
+                   for sid in (current, system, admins)]})
+    _validate_windows_acl(tmp_path)
+
+
 @pytest.mark.skipif(__import__("os").name != "nt", reason="native Windows security APIs")
 def test_native_windows_acl_snapshot_reads_current_token_and_temp_directory(tmp_path, monkeypatch):
     monkeypatch.undo()
@@ -325,6 +336,19 @@ def test_native_windows_acl_snapshot_reads_current_token_and_temp_directory(tmp_
     assert isinstance(snapshot["access"], list)
 
 
+@pytest.mark.skipif(__import__("os").name != "nt", reason="native Windows ACL mutation")
+def test_native_acl_restriction_model_on_disposable_directory(tmp_path, monkeypatch):
+    monkeypatch.undo()
+    import orca_ops.archive as archive_module
+
+    archive_module._restrict_windows_acl(tmp_path)
+    snapshot = archive_module._windows_acl_snapshot(tmp_path)
+    archive_module._validate_windows_acl(tmp_path)
+    assert snapshot["ownerSid"] in {snapshot["currentSid"], "S-1-5-18", "S-1-5-32-544"}
+    assert {entry["sid"] for entry in snapshot["access"]} == {
+        snapshot["currentSid"], "S-1-5-18", "S-1-5-32-544"}
+
+
 def test_invalid_utc_day_entry_is_integrity_failure(tmp_path):
     archive = tmp_path / "archive"
     archive.mkdir()
@@ -332,6 +356,34 @@ def test_invalid_utc_day_entry_is_integrity_failure(tmp_path):
             "compressed_sha256": "y", "row_count": 1, "source_commit": "commit"}
     (archive / "manifest-v1.json").write_text(json.dumps({"contract_version": 1, "shards": [item]}), encoding="utf-8")
     result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z")
+    assert result["status"] == "integrity_failed"
+
+
+def test_replay_rejects_manifest_source_commit_mismatch(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive = tmp_path / "archive"
+    archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    path = archive / "manifest-v1.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["shards"][0]["source_commit"] = "different-commit"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                              current_version=True)
+    assert result["status"] == "integrity_failed"
+
+
+def test_replay_rejects_manifest_record_type_mismatch(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive = tmp_path / "archive"
+    archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    path = archive / "manifest-v1.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["shards"][0]["record_types"] = ["not_a_ledger_table"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    result = replay_preflight(archive, start="2020-01-02T00:00:00Z", end="2020-01-03T00:00:00Z",
+                              current_version=True)
     assert result["status"] == "integrity_failed"
 
 
@@ -347,6 +399,50 @@ def test_archive_validates_ledger_file_acl_before_sqlite_access(tmp_path, monkey
     archive_eligible(db_path, _config(tmp_path), tmp_path / "archive",
                       as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
     assert db_path in seen
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows ledger DACL guard")
+def test_ledger_open_fails_closed_on_broad_file_dacl(tmp_path, monkeypatch):
+    import orca_ops.archive as archive_module
+
+    monkeypatch.undo()
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite3.connect(db_path).close()
+    monkeypatch.setattr(archive_module, "_windows_acl_snapshot", lambda _path: {
+        "currentSid": "S-1-5-21-1", "ownerSid": "S-1-5-21-1", "protected": False,
+        "access": [{"sid": "S-1-1-0", "inherited": True, "type": "Allow", "rights": 0x1F01FF}]})
+    with pytest.raises(ArchiveError, match="SQLite ledger file ACL"):
+        open_ledger(db_path)
+
+
+def test_fixed_manifest_temp_collision_is_preserved(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    collision = archive / ".manifest-v1.tmp"
+    collision.write_text("keep", encoding="utf-8")
+    archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert collision.read_text(encoding="utf-8") == "keep"
+    assert (archive / "manifest-v1.json").is_file()
+
+
+def test_manifest_symlink_is_rejected_without_touching_target(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    _seed(db_path)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("outside", encoding="utf-8")
+    manifest = archive / "manifest-v1.json"
+    try:
+        manifest.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    with pytest.raises(ArchiveError, match="symlink or reparse"):
+        archive_eligible(db_path, _config(tmp_path), archive, as_of=datetime(2020, 3, 1, tzinfo=timezone.utc))
+    assert outside.read_text(encoding="utf-8") == "outside"
+    assert len(rows(init_db(db_path), "observations")) == 1
 
 
 @pytest.mark.skipif(__import__("os").name != "nt", reason="Windows file DACL integration")

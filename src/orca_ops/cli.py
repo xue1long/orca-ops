@@ -19,15 +19,13 @@ from .ops.acceptance import evaluate_predicate
 from .ops.reconciler import build_expected_occurrences
 from .ops.report import render
 from .storage import append_collection_attempts, init_db, remove_empty_unplanned_rows, rows, upsert_metric_results, upsert_observations, upsert_occurrences
-from .archive import ArchiveError, archive_eligible, default_data_root, default_ledger_path, prepare_data_root, replay_preflight
+from .archive import ArchiveError, archive_eligible, default_data_root, default_ledger_path, open_ledger, prepare_data_root, replay_preflight
 
 
 def _readonly_db(path: Path) -> sqlite3.Connection | None:
     if not path.exists():
         return None
-    db = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
-    db.row_factory = sqlite3.Row
-    return db
+    return open_ledger(path, readonly=True)
 
 
 def _freshness(db: sqlite3.Connection | None) -> dict[str, Any]:

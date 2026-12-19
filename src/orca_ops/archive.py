@@ -60,6 +60,7 @@ def prepare_data_root(root: str | Path) -> Path:
 
 def _restrict_windows_acl(path: Path) -> None:
     current_sid = _current_windows_sid()
+    subprocess.run(["icacls", str(path), "/reset"], capture_output=True, text=True, check=True)
     subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{current_sid}:F", "*S-1-5-18:F", "*S-1-5-32-544:F"],
                    capture_output=True, text=True, check=True)
 
@@ -170,8 +171,8 @@ def _validate_windows_acl(path: Path, *, kind: str = "data path") -> None:
         acl = _windows_acl_snapshot(path)
         allowed = {acl["currentSid"], "S-1-5-18", "S-1-5-32-544"}
         entries = acl["access"] if isinstance(acl["access"], list) else [acl["access"]]
-        if (not acl.get("protected") or acl.get("ownerSid") not in allowed or
-                any(entry.get("sid") not in allowed or entry.get("inherited") or entry.get("type") != "Allow"
+        if (acl.get("ownerSid") not in allowed or
+                any(entry.get("sid") not in allowed or entry.get("type") != "Allow"
                     or entry.get("rights") != 0x1F01FF for entry in entries) or
                 {entry.get("sid") for entry in entries} != allowed):
             raise ArchiveError(f"{kind} ACL is not restricted to the current user, SYSTEM, and Administrators")
@@ -214,6 +215,64 @@ def _validate_directory(path: Path, root: Path) -> Path:
     if os.name == "nt":
         _validate_windows_acl(resolved)
     return resolved
+
+
+def open_ledger(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
+    """Validate ledger path and ACL before SQLite opens it."""
+    if str(path) == ":memory:":
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        return connection
+    target = _canonical_directory(Path(path), allow_missing=not readonly)
+    if target.exists():
+        _reject_reparse(target)
+        if os.name == "nt":
+            _validate_windows_acl(target, kind="SQLite ledger file")
+    elif readonly:
+        raise FileNotFoundError(target)
+    if readonly:
+        connection = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True)
+    else:
+        if os.name == "nt":
+            _validate_windows_acl(target.parent, kind="SQLite ledger directory")
+        connection = sqlite3.connect(target)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def _write_manifest_atomic(directory: Path, manifest_path: Path, data: bytes) -> None:
+    """Create an exclusive sibling temp after validating the destination directory."""
+    canonical = _canonical_directory(directory, allow_missing=False)
+    if canonical != directory.resolve(strict=True):
+        raise ArchiveError("archive directory changed during manifest publication")
+    _validate_directory(canonical, canonical.parent)
+    if manifest_path.exists():
+        _reject_reparse(manifest_path)
+        if os.name == "nt":
+            _validate_windows_acl(manifest_path, kind="archive manifest file")
+    fd, name = tempfile.mkstemp(prefix=".manifest-v1.", suffix=".tmp", dir=canonical)
+    temporary = Path(name)
+    fd_open = True
+    try:
+        if os.name == "nt":
+            _restrict_windows_acl(temporary)
+            _validate_windows_acl(temporary, kind="new archive manifest file")
+        _reject_reparse(temporary)
+        with os.fdopen(fd, "wb") as stream:
+            fd_open = False
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _canonical_directory(canonical, allow_missing=False) != canonical:
+            raise ArchiveError("archive directory changed during manifest publication")
+        if manifest_path.exists():
+            _reject_reparse(manifest_path)
+        os.replace(temporary, manifest_path)
+    finally:
+        if fd_open:
+            os.close(fd)
+        if temporary.exists():
+            temporary.unlink()
 
 
 def _validate_existing_layout(root: Path) -> None:
@@ -452,12 +511,7 @@ def _archive_eligible_locked(db_path: str | Path, config_dir: str | Path, archiv
     manifest = {"contract_version": CONTRACT_VERSION, "generated_at": now.isoformat(), "cutoff_utc": cutoff.isoformat(),
                 "application_version": "0.1.0", "shards": [item for item in prior_shards if item.get("utc_day") not in new_days] + marker_rows}
     manifest_data = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    manifest_tmp = archive_dir / ".manifest-v1.tmp"
-    manifest_tmp.write_bytes(manifest_data)
-    if os.name == "nt":
-        _restrict_windows_acl(manifest_tmp)
-        _validate_windows_acl(manifest_tmp, kind="new archive manifest file")
-    os.replace(manifest_tmp, manifest_path)
+    _write_manifest_atomic(archive_dir, manifest_path, manifest_data)
     try:
         for item in marker_rows:
             db.execute("INSERT OR IGNORE INTO archive_markers VALUES(?,?,?,?,?,?,?)",
@@ -551,10 +605,15 @@ def replay_preflight(archive_dir: str | Path, *, start: str, end: str, current_v
             continue
         records = doc.get("records") if isinstance(doc, dict) else None
         row_records = [record for record in records if isinstance(record, dict) and record.get("kind") == "row"] if isinstance(records, list) else []
+        actual_types = sorted({record.get("table") for record in row_records})
+        config_records = [record for record in records if isinstance(record, dict) and record.get("kind") == "config"] if isinstance(records, list) else []
+        actual_config_hashes = {record.get("name"): record.get("sha256") for record in config_records}
         if (hashlib.sha256(compressed).hexdigest() != entry.get("compressed_sha256") or
                 hashlib.sha256(raw).hexdigest() != entry.get("sha256") or
                 not isinstance(doc, dict) or doc.get("contract_version") != CONTRACT_VERSION or doc.get("utc_day") != day or
-                len(row_records) != entry.get("row_count")):
+                doc.get("source_commit") != entry.get("source_commit") or
+                len(row_records) != entry.get("row_count") or entry.get("record_types") != actual_types or
+                entry.get("config_hashes") != actual_config_hashes):
             integrity.append(day)
         else:
             source_commits.add(entry.get("source_commit"))
