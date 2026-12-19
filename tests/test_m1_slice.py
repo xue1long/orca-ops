@@ -736,6 +736,74 @@ def test_t02_raw_fixture_does_not_yet_supply_delivery_evidence():
     assert "deliveryComplete" not in projected.get("outputSnapshot", {})
 
 
+@pytest.mark.parametrize(("content", "expected"), [
+    ('{"dayDataRead":false,"deliveryComplete":false}', (False, False)),
+    (' { "dayDataRead" : true, "deliveryComplete" : true } ', (True, True)),
+    ('{"dayDataRead":true,"deliveryComplete":true,"extra":false}', None),
+    ('prefix {"dayDataRead":true,"deliveryComplete":true}', None),
+    ('{"dayDataRead":true,"deliveryComplete":true} suffix', None),
+    ('{"dayDataRead":null,"deliveryComplete":true}', None),
+    ('{"dayDataRead":1,"deliveryComplete":true}', None),
+    ('{"dayDataRead":"true","deliveryComplete":true}', None),
+    ('PILOT-OK', None),
+    ('{"dayDataRead":true,"dayDataRead":false,"deliveryComplete":true}', None),
+])
+def test_t02_json_content_bridge_requires_exact_boolean_object(content, expected):
+    projected = project_run({"id": "bridge", "outputSnapshot": {"content": content}})
+    snapshot = projected["outputSnapshot"]
+    predicate = load_acceptance(ROOT / "config/acceptance.toml")[0]
+    result = evaluate_predicate(predicate, projected)
+    if expected is None:
+        assert "dayDataRead" not in snapshot
+        assert "deliveryComplete" not in snapshot
+        assert result["verdict"] == "NOT_RUN"
+        assert {check["result"] for check in result["checks"]
+                if check["check_id"] in {"day-data-read", "delivery-complete"}} == {"NOT_RUN"}
+    else:
+        assert (snapshot["dayDataRead"], snapshot["deliveryComplete"]) == expected
+        assert all(type(snapshot[key]) is bool for key in ("dayDataRead", "deliveryComplete"))
+        delivery_results = {check["check_id"]: check["result"] for check in result["checks"]
+                            if check["check_id"] in {"day-data-read", "delivery-complete"}}
+        wanted = "PASS" if expected == (True, True) else "FAIL"
+        assert set(delivery_results.values()) == {wanted}
+    assert "content" not in snapshot
+
+
+def test_t02_json_content_bridge_persists_only_booleans_and_report_metadata(tmp_path, capsys):
+    raw = {"id": "bridge-run", "automationId": "a87c384f-8137-4c31-bac7-71e76963b2de",
+           "status": "completed", "outputSnapshot": {
+               "truncated": False,
+               "content": '{"dayDataRead":true,"deliveryComplete":true}',
+           }}
+    projected = project_run(raw)
+    db_path = tmp_path / "ledger.sqlite"
+    db = init_db(db_path)
+    projected.update(source_id="run:bridge-run", observed_at="2026-12-19T09:01:00Z")
+    upsert_observations(db, [projected])
+    saved = json.loads(rows(db, "observations")[0]["payload_json"])
+    assert saved["outputSnapshot"]["dayDataRead"] is True
+    assert saved["outputSnapshot"]["deliveryComplete"] is True
+    assert "content" not in saved["outputSnapshot"]
+    assert "{\"dayDataRead\"" not in json.dumps(saved)
+
+    malformed = project_run({"id": "free-text", "outputSnapshot": {
+        "content": "PILOT-OK FREE_TEXT_SENTINEL"}})
+    malformed.update(source_id="run:free-text", observed_at="2026-12-19T09:02:00Z")
+    upsert_observations(db, [malformed])
+    persisted = json.dumps(rows(db, "observations"))
+    assert "FREE_TEXT_SENTINEL" not in persisted
+    assert "PILOT-OK" not in persisted
+    db.close()
+
+    assert main(["--config-dir", str(ROOT / "config"), "--db", str(db_path), "report", "--json"]) == 0
+    report = capsys.readouterr().out
+    assert "dayDataRead" not in report
+    assert "deliveryComplete" not in report
+    assert "content" not in report
+    assert "FREE_TEXT_SENTINEL" not in report
+    assert "PILOT-OK" not in report
+
+
 def test_a07_counts_unknown_occurrences_separately_from_known_failures():
     got = evaluate("A07", [
         {"status": "unknown", "scheduled_at": "2026-12-19T01:00:00Z", "evidence_ref": "slot:unknown"},
