@@ -12,8 +12,18 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .archive import ArchiveError, CONTRACT_VERSION, _canonical_directory, _reject_reparse, _valid_utc_day, replay_preflight
-from .archive import open_ledger
+from .archive import (
+    ArchiveError,
+    CONTRACT_VERSION,
+    _canonical_directory,
+    _reject_reparse,
+    _restrict_windows_acl,
+    _valid_utc_day,
+    _validate_directory,
+    _validate_windows_acl,
+    open_ledger,
+    replay_preflight,
+)
 
 BACKUP_FORMAT_VERSION = 1
 BACKUP_MANIFEST = "backup-manifest-v1.json"
@@ -28,18 +38,27 @@ def create_backup(data_root: str | Path, destination: str | Path, *,
                                      allow_missing=False)
     if not source_db.is_file():
         raise ArchiveError("backup ledger is not a regular file")
+    _validate_directory(root, root)
+    _validate_directory(root / "data", root)
+    backups_dir = _canonical_directory(root / "data" / "backups", allow_missing=False)
+    _validate_directory(backups_dir, root)
     archive_dir = _canonical_directory(root / "data" / "archive", allow_missing=False)
+    _validate_directory(archive_dir, root)
     requested = Path(os.path.abspath(destination))
     if requested.exists() or requested.is_symlink():
         raise ArchiveError("backup destination already exists")
     parent = _canonical_directory(requested.parent, allow_missing=False)
     requested = parent / requested.name
-    if requested == archive_dir or archive_dir in requested.parents:
-        raise ArchiveError("backup destination cannot be inside the archive directory")
+    try:
+        parent.relative_to(backups_dir)
+    except ValueError:
+        raise ArchiveError("backup destination must be inside data/backups") from None
+    _validate_directory(parent, root)
 
     stage = Path(tempfile.mkdtemp(prefix=".orca-ops-backup-", dir=parent))
     lock_db: sqlite3.Connection | None = None
     try:
+        _secure_new_directory(stage, parent, "backup staging directory")
         # Serialize with archive writers while SQLite's online backup API snapshots
         # the ledger and the related archive files are copied and verified.
         lock_db = open_ledger(source_db, readonly=False)
@@ -60,6 +79,7 @@ def create_backup(data_root: str | Path, destination: str | Path, *,
 
         target_archive = stage / "archive"
         target_archive.mkdir()
+        _secure_new_directory(target_archive, stage, "backup archive directory")
         _copy_archive_batch(archive_dir, target_archive)
         archive_info = _archive_metadata(target_archive, snapshot_path)
         files = [_file_record(stage, Path("ledger.sqlite"))]
@@ -84,6 +104,12 @@ def create_backup(data_root: str | Path, destination: str | Path, *,
         }
         manifest_bytes = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
         (stage / BACKUP_MANIFEST).write_bytes(manifest_bytes)
+        _validate_created_file(stage / "ledger.sqlite", stage, "backup ledger file")
+        _validate_created_file(stage / BACKUP_MANIFEST, stage, "backup manifest file")
+        for shard in archive_info["archive_shards"]:
+            _validate_created_file(stage / shard, target_archive, "backup archive shard file")
+        _validate_created_file(stage / "archive" / "manifest-v1.json", target_archive,
+                               "backup archive index file")
         _validate_backup_batch(stage)
         if requested.exists() or requested.is_symlink():
             raise ArchiveError("backup destination already exists")
@@ -112,17 +138,23 @@ def restore_backup(backup_dir: str | Path, target_root: str | Path) -> dict[str,
         raise ArchiveError("restore target must be isolated from the backup source")
 
     refs = _validate_backup_batch(source)
+    _validate_directory(parent, parent)
     stage = Path(tempfile.mkdtemp(prefix=".orca-ops-restore-", dir=parent))
     try:
+        _secure_new_directory(stage, parent, "restore staging directory")
         data = stage / "data"
         data.mkdir()
+        _secure_new_directory(data, stage, "restored data directory")
         shutil.copyfile(source / refs["ledger"], data / "ledger.sqlite")
         archive = data / "archive"
         archive.mkdir()
+        _secure_new_directory(archive, data, "restored archive directory")
         for ref in [refs["archive_manifest"], *refs["archive_shards"]]:
             destination = stage / "data" / ref
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / ref, destination)
+            _validate_created_file(destination, destination.parent, "restored archive file")
+        _validate_created_file(data / "ledger.sqlite", data, "restored ledger file")
         _archive_metadata(archive, data / "ledger.sqlite")
         if target.exists() or target.is_symlink():
             raise ArchiveError("restore target must be a new directory")
@@ -145,6 +177,20 @@ def _copy_archive_batch(source: Path, destination: Path) -> None:
         src = source / name
         _reject_reparse(src)
         shutil.copyfile(src, destination / name)
+
+
+def _secure_new_directory(path: Path, parent: Path, kind: str) -> None:
+    if os.name == "nt":
+        # Explicit protection makes all subsequently created files inherit the
+        # same restricted ACL, including after the staging directory is renamed.
+        _restrict_windows_acl(path)
+        _validate_windows_acl(path, kind=kind)
+        _validate_windows_acl(parent, kind=f"{kind} parent")
+
+
+def _validate_created_file(path: Path, parent: Path, kind: str) -> None:
+    if os.name == "nt":
+        _validate_windows_acl(path, kind=kind, parent_path=parent)
 
 
 def _read_archive_manifest(archive_dir: Path) -> dict[str, Any]:

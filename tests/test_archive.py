@@ -447,7 +447,7 @@ def test_backup_cli_snapshots_online_ledger_and_restore_cli_recovers_archive_bat
             "SELECT marker_id,contract_version,shard_name,archived_at,cutoff_utc,row_count,sha256 FROM archive_markers ORDER BY shard_name")]
         contract_version = source_db.execute("SELECT contract_version FROM archive_contract WHERE singleton=1").fetchone()[0]
         source_db.close()
-        backup_dir = tmp_path / "backup-batch"
+        backup_dir = root / "data" / "backups" / "backup-batch"
         assert main(["--db", str(ledger), "backup", "--data-root", str(root),
                      "--destination", str(backup_dir), "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["status"] == "ok"
@@ -483,7 +483,7 @@ def test_backup_cli_snapshots_online_ledger_and_restore_cli_recovers_archive_bat
 @pytest.mark.parametrize("damage", ["corrupt", "incomplete"])
 def test_restore_rejects_damaged_or_incomplete_batch_without_changing_source_or_target(tmp_path, damage):
     root, ledger, _archive = _backup_fixture(tmp_path)
-    backup_dir = tmp_path / "backup-batch"
+    backup_dir = root / "data" / "backups" / "backup-batch"
     assert main(["--db", str(ledger), "backup", "--data-root", str(root),
                  "--destination", str(backup_dir), "--json"]) == 0
     manifest = json.loads((backup_dir / "backup-manifest-v1.json").read_text(encoding="utf-8"))
@@ -502,6 +502,73 @@ def test_restore_rejects_damaged_or_incomplete_batch_without_changing_source_or_
     after = {path.relative_to(backup_dir).as_posix(): path.read_bytes()
              for path in backup_dir.rglob("*") if path.is_file()}
     assert after == before
+
+
+def test_backup_destination_must_be_contained_in_data_backups(tmp_path, capsys):
+    root, ledger, _archive = _backup_fixture(tmp_path)
+    outside = tmp_path / "outside-backup"
+    before_rows = rows(init_db(ledger), "observations")
+    assert main(["--db", str(ledger), "backup", "--data-root", str(root),
+                 "--destination", str(outside), "--json"]) == 2
+    assert "inside data/backups" in capsys.readouterr().err
+    assert not outside.exists()
+    assert rows(init_db(ledger), "observations") == before_rows
+    assert list((root / "data" / "backups").iterdir()) == []
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows ACL guard")
+def test_backup_rejects_unsafe_backups_root_acl_before_staging(tmp_path, monkeypatch):
+    root, ledger, _archive = _backup_fixture(tmp_path)
+    backups = root / "data" / "backups"
+    backups.mkdir(exist_ok=True)
+    target = backups / "new-batch"
+    import orca_ops.backup as backup_module
+
+    def reject_backups_root(path, *, kind="data path"):
+        if path == backups:
+            raise ArchiveError("backups root ACL rejected")
+
+    monkeypatch.setattr(backup_module, "_validate_windows_acl", reject_backups_root)
+    with pytest.raises(ArchiveError, match="backups root ACL rejected"):
+        backup_module.create_backup(root, target, ledger_path=ledger)
+    assert not target.exists()
+    assert list(backups.iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["backup", "restore"])
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows ACL guard")
+def test_acl_failure_does_not_publish_sensitive_backup_or_restore_files(tmp_path, monkeypatch, operation):
+    root, ledger, _archive = _backup_fixture(tmp_path)
+    backup_dir = root / "data" / "backups" / "backup-batch"
+    backup_contents = None
+    if operation == "restore":
+        assert main(["--db", str(ledger), "backup", "--data-root", str(root),
+                     "--destination", str(backup_dir), "--json"]) == 0
+        backup_contents = {path.relative_to(backup_dir).as_posix(): path.read_bytes()
+                           for path in backup_dir.rglob("*") if path.is_file()}
+    ledger_before = ledger.read_bytes()
+    import orca_ops.backup as backup_module
+
+    def reject_stage_acl(path, *, kind="data path", parent_path=None):
+        if kind == f"{operation} staging directory":
+            raise ArchiveError("staging ACL rejected")
+
+    monkeypatch.setattr(backup_module, "_validate_windows_acl", reject_stage_acl)
+    if operation == "backup":
+        target = root / "data" / "backups" / "new-batch"
+        with pytest.raises(ArchiveError, match="staging ACL rejected"):
+            backup_module.create_backup(root, target, ledger_path=ledger)
+        assert not target.exists()
+        assert list((root / "data" / "backups").iterdir()) == []
+        assert ledger.read_bytes() == ledger_before
+    else:
+        target = tmp_path / "restored-profile"
+        with pytest.raises(ArchiveError, match="staging ACL rejected"):
+            backup_module.restore_backup(backup_dir, target)
+        assert not target.exists()
+        assert not list(tmp_path.glob(".orca-ops-restore-*"))
+        assert {path.relative_to(backup_dir).as_posix(): path.read_bytes()
+                for path in backup_dir.rglob("*") if path.is_file()} == backup_contents
 
 
 def test_archive_cli_uses_data_root_and_isolates_acl_side_effects(tmp_path, capsys, monkeypatch):

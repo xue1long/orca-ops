@@ -275,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit(result, args.json)
             return 0
         if args.command == "backup":
-            root = args.data_root or default_data_root()
+            root = prepare_data_root(args.data_root or default_data_root())
             result = create_backup(root, args.destination, ledger_path=args.db)
             _emit(result, args.json)
             return 0
