@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .adapters.orca_cli import collect_automations, collect_runs
 from .config import ConfigError, load_acceptance, load_metrics, load_plans
@@ -234,7 +234,8 @@ def _safe_report_value(key: str, value: Any) -> Any | None:
             return None
         try:
             datetime.fromisoformat(value[:10])
-        except ValueError:
+            ZoneInfo(value.split(" ", 1)[1])
+        except (ValueError, ZoneInfoNotFoundError):
             return None
         return value
     if key == "ratio":

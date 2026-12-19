@@ -14,6 +14,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .adapters.orca_cli import FIELDS_AUTOMATION, FIELDS_RUN
 
@@ -427,6 +428,14 @@ def _safe_projected_value(key: str, value: Any) -> Any | None:
             return None
         return value if value in CLOSED_ENUMS[key] else None
     if key in IDENTIFIER_FIELDS:
+        if key == "timezone":
+            if not isinstance(value, str):
+                return None
+            try:
+                ZoneInfo(value)
+            except (ZoneInfoNotFoundError, ValueError):
+                return None
+            return value
         if key == "schedule_revision" and isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return value
         return value if isinstance(value, str) and ID_RE.fullmatch(value) else None

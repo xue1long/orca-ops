@@ -134,13 +134,13 @@ def test_report_projection_omits_unapproved_text_and_marks_missing(tmp_path, cap
 
     raw = {"as_of": "2026-12-19T00:00:00Z",
            "freshness": {"quality": "FRESHNESS_SENTINEL"},
-           "metrics": [{"metric_id": "A01", "metric_version": "1", "window": "WINDOW_SENTINEL",
+           "metrics": [{"metric_id": "A01", "metric_version": "1", "window": "2026-12-19 SECRET_SENTINEL",
                         "n": 1, "d": 2, "status": "n/d", "checks": [{"check_id": "c1", "method": "field_eq",
                         "result": "PASS", "note": "CHECK_NOTE_SENTINEL"}]}],
            "errors": ["REPORT_ERROR_SENTINEL"]}
     projected = _project_report_model(raw)
     encoded = json.dumps(projected)
-    for sentinel in ("FRESHNESS_SENTINEL", "WINDOW_SENTINEL", "CHECK_NOTE_SENTINEL", "REPORT_ERROR_SENTINEL"):
+    for sentinel in ("FRESHNESS_SENTINEL", "SECRET_SENTINEL", "CHECK_NOTE_SENTINEL", "REPORT_ERROR_SENTINEL"):
         assert sentinel not in encoded
     assert projected["input_completeness"] == "partial_missing_data"
     assert "report.metrics.0.window" in projected["missing_dependencies"]
@@ -149,9 +149,22 @@ def test_report_projection_omits_unapproved_text_and_marks_missing(tmp_path, cap
     fixture.write_text(json.dumps(raw), encoding="utf-8")
     assert main(["report", "--fixture", str(fixture), "--json"]) == 0
     output = capsys.readouterr().out
-    for sentinel in ("FRESHNESS_SENTINEL", "WINDOW_SENTINEL", "CHECK_NOTE_SENTINEL", "REPORT_ERROR_SENTINEL"):
+    for sentinel in ("FRESHNESS_SENTINEL", "SECRET_SENTINEL", "CHECK_NOTE_SENTINEL", "REPORT_ERROR_SENTINEL"):
         assert sentinel not in output
     assert "partial_missing_data" in output
+
+
+def test_timezone_values_require_supported_zoneinfo(tmp_path):
+    from orca_ops.archive import _safe_projected_value
+    from orca_ops.cli import _project_report_model
+
+    assert _safe_projected_value("timezone", "Asia/Shanghai") == "Asia/Shanghai"
+    assert _safe_projected_value("timezone", "SECRET_SENTINEL") is None
+    projected = _project_report_model({"metrics": [{"metric_id": "A01", "metric_version": "1",
+        "window": "2026-12-19 SECRET_SENTINEL", "n": 1, "d": 1, "status": "n/d"}]})
+    assert "SECRET_SENTINEL" not in json.dumps(projected)
+    assert projected["input_completeness"] == "partial_missing_data"
+    assert "report.metrics.0.window" in projected["missing_dependencies"]
 
 
 def test_projection_field_types_and_identifier_syntax_are_strict(tmp_path):
